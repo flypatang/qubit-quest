@@ -1,10 +1,1118 @@
-//! Circuit editor. Filled in by a separate task.
+//! Circuit editor: the board, palette and controls shown in the centre of the Play screen.
+//!
+//! The pure functions in this module (what a click or key does to a [`Session`], which wires a
+//! column's connector spans) take plain data so they can be unit tested without Bevy. The Bevy
+//! systems only translate input into those calls and rebuild the UI from the session.
+//!
+//! Change detection: systems that mutate the session go through [`with_session`] or
+//! `bypass_change_detection`, and only mark the session changed when something really changed.
 
-use bevy::prelude::*;
+use super::theme::{
+    ACCENT, BG, GOLD, PANEL, RED, TEXT, TEXT_DIM, WIRE, button, cell_color, cell_label, cell_name,
+    text,
+};
+use super::{EditorRoot, Fonts, Screen, Session, Sfx};
+use crate::quantum::{Cell, Circuit, ColumnStatus, Gate, basis_label};
+use bevy::{
+    color::Alpha,
+    picking::{Pickable, events::PointerClick, hover::Hovered, pointer::PointerButton},
+    prelude::*,
+    ui_widgets::{Activate, observe},
+};
+use rand::Rng;
 
-/// Plugin for the circuit editor. Currently empty.
+/// Side length of one circuit slot, in logical pixels.
+pub const SLOT_SIZE: f32 = 64.0;
+/// Horizontal gap between neighbouring slots on a wire.
+pub const SLOT_GAP: f32 = 10.0;
+/// Number of shots taken by "Measure ×100".
+pub const SHOTS: usize = 100;
+
+/// An editable slot on the board: wire `qubit` in column `col`. Prep columns have no `Slot`.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot {
+    /// Column index in the player's circuit.
+    pub col: usize,
+    /// Wire index, 0 is the top wire.
+    pub qubit: usize,
+}
+
+/// Marker for the container whose children are rebuilt from the session.
+#[derive(Component)]
+struct EditorHost;
+
+/// A palette tile, carrying the piece it selects.
+#[derive(Component, Clone, Copy)]
+struct PalettePiece(Cell);
+
+/// The translucent hover preview drawn inside a slot.
+#[derive(Component)]
+struct PreviewNode;
+
+/// Plugin for the circuit editor. Fills [`EditorRoot`] when the Play screen opens.
 pub struct EditorPlugin;
 
 impl Plugin for EditorPlugin {
-    fn build(&self, _app: &mut App) {}
+    fn build(&self, app: &mut App) {
+        app.add_systems(
+            Update,
+            (spawn_editor, rebuild_editor, update_previews, keyboard)
+                .run_if(in_state(Screen::Play))
+                .run_if(resource_exists::<Session>),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure logic
+// ---------------------------------------------------------------------------------------------
+
+/// Marks an edit: shows the whole circuit and forgets earlier measurements.
+fn after_edit(session: &mut Session) {
+    session.cursor = session.circuit.n_columns();
+    session.shots = None;
+    session.last_measurement = None;
+}
+
+/// Writes `cell` at `(col, qubit)`. Returns whether anything changed. Out-of-range slots are ignored.
+pub fn edit_cell(session: &mut Session, col: usize, qubit: usize, cell: Cell) -> bool {
+    if col >= session.circuit.n_columns() || qubit >= session.circuit.n_qubits() {
+        return false;
+    }
+    if session.circuit.get(col, qubit) == cell {
+        return false;
+    }
+    session.circuit.set(col, qubit, cell);
+    after_edit(session);
+    true
+}
+
+/// What a click on a board slot does, and which sound it makes.
+///
+/// `secondary` is the right mouse button. With a piece held, a left click places it, or removes
+/// it if the slot already holds that piece. With nothing held, a left click removes a filled slot
+/// and is refused (`Sfx::Error`) on an empty one. A right click removes a filled slot and does
+/// nothing on an empty one.
+///
+/// Returns `None` when nothing happens, including for out-of-range slots.
+pub fn click_slot(session: &mut Session, col: usize, qubit: usize, secondary: bool) -> Option<Sfx> {
+    if col >= session.circuit.n_columns() || qubit >= session.circuit.n_qubits() {
+        return None;
+    }
+    let current = session.circuit.get(col, qubit);
+    if secondary {
+        if current == Cell::Empty {
+            return None;
+        }
+        edit_cell(session, col, qubit, Cell::Empty);
+        return Some(Sfx::Remove);
+    }
+    match session.selected {
+        Some(piece) if current == piece => {
+            edit_cell(session, col, qubit, Cell::Empty);
+            Some(Sfx::Remove)
+        }
+        Some(piece) => {
+            edit_cell(session, col, qubit, piece);
+            Some(Sfx::Place)
+        }
+        None if current != Cell::Empty => {
+            edit_cell(session, col, qubit, Cell::Empty);
+            Some(Sfx::Remove)
+        }
+        None => Some(Sfx::Error),
+    }
+}
+
+/// Toggles the held palette piece: selecting the held piece again puts it down.
+pub fn toggle_selection(session: &mut Session, piece: Cell) -> bool {
+    session.selected = if session.selected == Some(piece) {
+        None
+    } else {
+        Some(piece)
+    };
+    true
+}
+
+/// Sets the held piece. Returns whether it changed.
+pub fn select(session: &mut Session, piece: Option<Cell>) -> bool {
+    if session.selected == piece {
+        return false;
+    }
+    session.selected = piece;
+    true
+}
+
+/// Moves the cursor to `cursor`, clamped to `0..=n_columns`. Returns whether it changed.
+pub fn set_cursor(session: &mut Session, cursor: usize) -> bool {
+    let target = cursor.min(session.circuit.n_columns());
+    if session.cursor == target {
+        return false;
+    }
+    session.cursor = target;
+    true
+}
+
+/// Steps the cursor one column forward or back, clamped. Returns whether it changed.
+pub fn step_cursor(session: &mut Session, forward: bool) -> bool {
+    let current = session.cursor;
+    let target = if forward {
+        current + 1
+    } else {
+        current.saturating_sub(1)
+    };
+    set_cursor(session, target)
+}
+
+/// Empties the circuit, keeping its size. Returns whether anything was removed.
+pub fn clear_circuit(session: &mut Session) -> bool {
+    if session.circuit.gate_count() == 0 {
+        return false;
+    }
+    session.circuit.clear();
+    after_edit(session);
+    true
+}
+
+/// Samples one measurement of the final state into `session.last_measurement`.
+/// The circuit itself is not changed.
+pub fn measure_once(session: &mut Session, rng: &mut impl Rng) {
+    let counts = session.final_state().sample(1, rng);
+    session.last_measurement = counts.iter().position(|&count| count > 0);
+}
+
+/// Takes [`SHOTS`] measurements of the final state into `session.shots`.
+/// The circuit itself is not changed.
+pub fn measure_many(session: &mut Session, rng: &mut impl Rng) {
+    session.shots = Some(session.final_state().sample(SHOTS, rng));
+}
+
+/// The palette piece a key selects, if the key names a piece and the palette contains it.
+///
+/// H X Y Z S T name the gates, C is Control and W is Swap. Esc is handled by the play screen.
+pub fn piece_for_key(key: KeyCode, palette: &[Cell]) -> Option<Cell> {
+    let piece = match key {
+        KeyCode::KeyH => Cell::Gate(Gate::H),
+        KeyCode::KeyX => Cell::Gate(Gate::X),
+        KeyCode::KeyY => Cell::Gate(Gate::Y),
+        KeyCode::KeyZ => Cell::Gate(Gate::Z),
+        KeyCode::KeyS => Cell::Gate(Gate::S),
+        KeyCode::KeyT => Cell::Gate(Gate::T),
+        KeyCode::KeyC => Cell::Control,
+        KeyCode::KeyW => Cell::Swap,
+        _ => return None,
+    };
+    palette.contains(&piece).then_some(piece)
+}
+
+/// The keyboard shortcut shown under a palette tile. Empty for [`Cell::Empty`].
+pub fn shortcut(cell: Cell) -> &'static str {
+    match cell {
+        Cell::Empty => "",
+        Cell::Gate(gate) => gate.label(),
+        Cell::Control => "C",
+        Cell::Swap => "W",
+    }
+}
+
+/// A one-sentence description of a piece, shown when it is held.
+pub fn description(cell: Cell) -> &'static str {
+    match cell {
+        Cell::Empty => "",
+        Cell::Gate(gate) => gate.description(),
+        Cell::Control => "The gate in the same column only happens if this wire is 1.",
+        Cell::Swap => "Exchanges two wires. Place two × in the same column.",
+    }
+}
+
+/// The vertical connector of a column, as the top and bottom wire indices it links.
+///
+/// Only a valid column with a control or a swap has one. It runs from the top-most to the
+/// bottom-most non-empty cell. Returns `None` otherwise, or when that span is a single wire.
+pub fn connector_span(circuit: &Circuit, col: usize) -> Option<(usize, usize)> {
+    if circuit.column_status(col) != ColumnStatus::Ok {
+        return None;
+    }
+    let cells = circuit.column(col);
+    if !cells
+        .iter()
+        .any(|cell| matches!(cell, Cell::Control | Cell::Swap))
+    {
+        return None;
+    }
+    let mut involved = cells
+        .iter()
+        .enumerate()
+        .filter(|(_, cell)| **cell != Cell::Empty)
+        .map(|(qubit, _)| qubit);
+    let top = involved.next()?;
+    let bottom = involved.next_back().unwrap_or(top);
+    (top < bottom).then_some((top, bottom))
+}
+
+/// The columns that cannot be applied, with the reason, in column order.
+pub fn invalid_columns(circuit: &Circuit) -> Vec<(usize, &'static str)> {
+    (0..circuit.n_columns())
+        .filter_map(|col| match circuit.column_status(col) {
+            ColumnStatus::Invalid(reason) => Some((col, reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Systems
+// ---------------------------------------------------------------------------------------------
+
+/// Runs an edit on the session and marks it changed only if `edit` reports a change.
+fn with_session(session: &mut ResMut<Session>, edit: impl FnOnce(&mut Session) -> bool) -> bool {
+    let changed = edit(session.bypass_change_detection());
+    if changed {
+        session.set_changed();
+    }
+    changed
+}
+
+/// Adds the host container under every new [`EditorRoot`]. Its contents are built by [`rebuild_editor`].
+fn spawn_editor(mut commands: Commands, roots: Query<Entity, Added<EditorRoot>>) {
+    for root in &roots {
+        commands.spawn((
+            EditorHost,
+            ChildOf(root),
+            Node {
+                width: percent(100),
+                height: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(12),
+                ..default()
+            },
+        ));
+    }
+}
+
+/// Rebuilds the board, palette and controls whenever the session changes or a host appears.
+fn rebuild_editor(
+    mut commands: Commands,
+    session: Res<Session>,
+    fonts: Res<Fonts>,
+    hosts: Query<Entity, With<EditorHost>>,
+    new_hosts: Query<(), Added<EditorHost>>,
+) {
+    if !session.is_changed() && new_hosts.is_empty() {
+        return;
+    }
+    let session: &Session = &session;
+    let fonts: &Fonts = &fonts;
+    for host in &hosts {
+        commands.entity(host).despawn_children();
+        commands.entity(host).with_children(|p| {
+            spawn_board(p, session, fonts);
+            spawn_palette(p, session, fonts);
+            spawn_controls(p, session, fonts);
+        });
+    }
+}
+
+/// The circuit board: one row per wire, with prep tiles, editable slots, connectors and the cursor.
+fn spawn_board(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts) {
+    let circuit = &session.circuit;
+    let n_qubits = circuit.n_qubits();
+    let n_columns = circuit.n_columns();
+    let prep = &session.level.prep;
+    let reasons = invalid_columns(circuit);
+
+    p.spawn((
+        Node {
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            padding: UiRect::all(px(16)),
+            border_radius: BorderRadius::all(px(12)),
+            ..default()
+        },
+        BackgroundColor(BG),
+    ))
+    .with_children(|board| {
+        for qubit in 0..n_qubits {
+            board
+                .spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(10),
+                    ..default()
+                })
+                .with_children(|row| {
+                    row.spawn((
+                        Node {
+                            width: px(84),
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                        text(format!("q{qubit} |0⟩"), &fonts.mono, 16.0, TEXT),
+                    ));
+                    row.spawn(Node {
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(SLOT_GAP),
+                        ..default()
+                    })
+                    .with_children(|wire| {
+                        wire.spawn(wire_line());
+                        for prep_column in prep {
+                            let cell = prep_column.get(qubit).copied().unwrap_or(Cell::Empty);
+                            wire.spawn(prep_tile(cell, fonts));
+                        }
+                        if !prep.is_empty() {
+                            wire.spawn(prep_divider());
+                        }
+                        for col in 0..n_columns {
+                            wire.spawn(slot_bundle(session, col, qubit, fonts));
+                        }
+                    });
+                });
+        }
+        if !reasons.is_empty() {
+            let lines: Vec<String> = reasons
+                .iter()
+                .map(|(col, reason)| format!("Column {}: {reason}", col + 1))
+                .collect();
+            board.spawn((
+                Node {
+                    margin: UiRect::top(px(10)),
+                    ..default()
+                },
+                text(lines.join("\n"), &fonts.regular, 15.0, RED),
+            ));
+        }
+    });
+}
+
+/// The horizontal wire behind a row of slots. Spawned first so it draws underneath the tiles.
+fn wire_line() -> impl Bundle {
+    (
+        Pickable::IGNORE,
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0),
+            right: px(0),
+            top: px(SLOT_SIZE / 2.0 - 1.0),
+            height: px(2),
+            ..default()
+        },
+        BackgroundColor(WIRE),
+    )
+}
+
+/// A greyed, non-interactive tile for one cell of the level's fixed `prep` columns.
+fn prep_tile(cell: Cell, fonts: &Fonts) -> impl Bundle + use<> {
+    let fill = if cell == Cell::Empty {
+        PANEL
+    } else {
+        cell_color(cell).with_alpha(0.3)
+    };
+    (
+        Pickable::IGNORE,
+        Node {
+            width: px(SLOT_SIZE),
+            height: px(SLOT_SIZE),
+            flex_shrink: 0.0,
+            border: UiRect::all(px(2)),
+            border_radius: BorderRadius::all(px(10)),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        },
+        BackgroundColor(fill),
+        BorderColor::all(WIRE.with_alpha(0.4)),
+        children![(
+            Pickable::IGNORE,
+            text(cell_label(cell), &fonts.bold, 28.0, TEXT_DIM)
+        )],
+    )
+}
+
+/// The thin divider between the prep tiles and the editable columns.
+fn prep_divider() -> impl Bundle {
+    (
+        Pickable::IGNORE,
+        Node {
+            width: px(2),
+            height: px(SLOT_SIZE),
+            flex_shrink: 0.0,
+            margin: UiRect::horizontal(px(4)),
+            ..default()
+        },
+        BackgroundColor(WIRE),
+    )
+}
+
+/// One editable slot. Its colours and outline follow the circuit; its hover preview is updated
+/// by [`update_previews`] so that hovering never rebuilds the board.
+fn slot_bundle(session: &Session, col: usize, qubit: usize, fonts: &Fonts) -> impl Bundle + use<> {
+    let cell = session.circuit.get(col, qubit);
+    let alpha = if col >= session.cursor { 0.35 } else { 1.0 };
+    let (up, down) = match connector_span(&session.circuit, col) {
+        Some((top, bottom)) => (
+            qubit > top && qubit <= bottom,
+            qubit >= top && qubit < bottom,
+        ),
+        None => (false, false),
+    };
+    let cursor_here = col == session.cursor && session.cursor < session.circuit.n_columns();
+    let (outline_width, outline_color) = match session.circuit.column_status(col) {
+        ColumnStatus::Invalid(_) => (2.0, RED),
+        _ => (0.0, Color::NONE),
+    };
+    let (fill, border, label_color) = if cell == Cell::Empty {
+        (PANEL, WIRE.with_alpha(0.6 * alpha), BG)
+    } else {
+        (
+            cell_color(cell).with_alpha(alpha),
+            Color::NONE,
+            BG.with_alpha(alpha),
+        )
+    };
+
+    (
+        Slot { col, qubit },
+        Hovered::default(),
+        Node {
+            width: px(SLOT_SIZE),
+            height: px(SLOT_SIZE),
+            flex_shrink: 0.0,
+            border: UiRect::all(px(2)),
+            border_radius: BorderRadius::all(px(10)),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        },
+        BackgroundColor(fill),
+        BorderColor::all(border),
+        Outline {
+            width: px(outline_width),
+            offset: px(0),
+            color: outline_color,
+        },
+        observe(on_slot_click),
+        children![
+            connector_half(up, false),
+            connector_half(down, true),
+            cursor_marker(cursor_here),
+            (
+                PreviewNode,
+                Pickable::IGNORE,
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    width: percent(100),
+                    height: percent(100),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border_radius: BorderRadius::all(px(10)),
+                    ..default()
+                },
+                BackgroundColor(Color::NONE),
+                Visibility::Hidden,
+                text("", &fonts.bold, 28.0, BG),
+            ),
+            (
+                Pickable::IGNORE,
+                text(cell_label(cell), &fonts.bold, 28.0, label_color),
+            ),
+        ],
+    )
+}
+
+/// Half of a column's connector inside one slot: the upper half (`lower == false`) runs from the
+/// top edge to the centre, the lower half from the centre to the bottom edge.
+fn connector_half(on: bool, lower: bool) -> impl Bundle {
+    (
+        Pickable::IGNORE,
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(SLOT_SIZE / 2.0 - 1.0),
+            top: if lower { percent(50) } else { px(0) },
+            width: px(2),
+            height: percent(50),
+            display: if on { Display::Flex } else { Display::None },
+            ..default()
+        },
+        BackgroundColor(TEXT_DIM),
+    )
+}
+
+/// The thin accent bar in the gap just left of the cursor column.
+fn cursor_marker(on: bool) -> impl Bundle {
+    (
+        Pickable::IGNORE,
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(-(SLOT_GAP / 2.0 + 1.5)),
+            top: px(0),
+            width: px(3),
+            height: px(SLOT_SIZE),
+            display: if on { Display::Flex } else { Display::None },
+            ..default()
+        },
+        BackgroundColor(ACCENT),
+    )
+}
+
+/// The palette: one tile per piece, with its name, shortcut and a description of the held piece.
+fn spawn_palette(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts) {
+    p.spawn((
+        Node {
+            flex_direction: FlexDirection::Column,
+            row_gap: px(10),
+            padding: UiRect::all(px(12)),
+            border_radius: BorderRadius::all(px(12)),
+            ..default()
+        },
+        BackgroundColor(BG),
+    ))
+    .with_children(|panel| {
+        panel
+            .spawn(Node {
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(10),
+                row_gap: px(10),
+                ..default()
+            })
+            .with_children(|row| {
+                for &piece in &session.level.palette {
+                    row.spawn(palette_tile(piece, session.selected == Some(piece), fonts));
+                }
+            });
+        let hint = match session.selected {
+            Some(piece) => format!("{}: {}", cell_name(piece), description(piece)),
+            None => "Click a piece to pick it up, then click a slot. Esc puts it down.".to_owned(),
+        };
+        panel.spawn(text(hint, &fonts.regular, 15.0, TEXT_DIM));
+    });
+}
+
+/// One palette tile. Selecting it picks the piece up; the selected tile has a bright outline.
+fn palette_tile(piece: Cell, selected: bool, fonts: &Fonts) -> impl Bundle + use<> {
+    let (outline_width, outline_color) = if selected {
+        (3.0, TEXT)
+    } else {
+        (0.0, Color::NONE)
+    };
+    (
+        PalettePiece(piece),
+        Node {
+            width: px(92),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            row_gap: px(4),
+            ..default()
+        },
+        observe(on_palette_click),
+        children![
+            (
+                Pickable::IGNORE,
+                Node {
+                    width: px(SLOT_SIZE),
+                    height: px(SLOT_SIZE),
+                    border_radius: BorderRadius::all(px(10)),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+                BackgroundColor(cell_color(piece)),
+                Outline {
+                    width: px(outline_width),
+                    offset: px(2),
+                    color: outline_color,
+                },
+                children![(
+                    Pickable::IGNORE,
+                    text(cell_label(piece), &fonts.bold, 28.0, BG)
+                )],
+            ),
+            (
+                Pickable::IGNORE,
+                text(cell_name(piece), &fonts.regular, 12.0, TEXT),
+            ),
+            (
+                Pickable::IGNORE,
+                text(shortcut(piece), &fonts.mono, 14.0, ACCENT),
+            ),
+        ],
+    )
+}
+
+/// The controls row (cursor, clear, measure) and the readouts under it.
+fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts) {
+    let n_columns = session.circuit.n_columns();
+    let readout = readout_text(session);
+    p.spawn(Node {
+        flex_direction: FlexDirection::Column,
+        row_gap: px(8),
+        ..default()
+    })
+    .with_children(|controls| {
+        controls
+            .spawn(Node {
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+                row_gap: px(8),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn((
+                    button("⏮", fonts),
+                    observe(
+                        |_: On<Activate>,
+                         mut session: ResMut<Session>,
+                         mut sfx: MessageWriter<Sfx>| {
+                            if with_session(&mut session, |s| set_cursor(s, 0)) {
+                                sfx.write(Sfx::Click);
+                            }
+                        },
+                    ),
+                ));
+                row.spawn((
+                    button("◀ Step", fonts),
+                    observe(
+                        |_: On<Activate>,
+                         mut session: ResMut<Session>,
+                         mut sfx: MessageWriter<Sfx>| {
+                            if with_session(&mut session, |s| step_cursor(s, false)) {
+                                sfx.write(Sfx::Click);
+                            }
+                        },
+                    ),
+                ));
+                row.spawn((
+                    button("Step ▶", fonts),
+                    observe(
+                        |_: On<Activate>,
+                         mut session: ResMut<Session>,
+                         mut sfx: MessageWriter<Sfx>| {
+                            if with_session(&mut session, |s| step_cursor(s, true)) {
+                                sfx.write(Sfx::Click);
+                            }
+                        },
+                    ),
+                ));
+                row.spawn((
+                    button("⏭", fonts),
+                    observe(
+                        |_: On<Activate>,
+                         mut session: ResMut<Session>,
+                         mut sfx: MessageWriter<Sfx>| {
+                            if with_session(&mut session, |s| set_cursor(s, usize::MAX)) {
+                                sfx.write(Sfx::Click);
+                            }
+                        },
+                    ),
+                ));
+                row.spawn((
+                    button("Clear", fonts),
+                    observe(
+                        |_: On<Activate>,
+                         mut session: ResMut<Session>,
+                         mut sfx: MessageWriter<Sfx>| {
+                            if with_session(&mut session, clear_circuit) {
+                                sfx.write(Sfx::Remove);
+                            }
+                        },
+                    ),
+                ));
+                row.spawn((
+                    button("Measure", fonts),
+                    observe(
+                        |_: On<Activate>,
+                         mut session: ResMut<Session>,
+                         mut sfx: MessageWriter<Sfx>| {
+                            let mut rng = rand::rng();
+                            with_session(&mut session, |s| {
+                                measure_once(s, &mut rng);
+                                true
+                            });
+                            sfx.write(Sfx::Measure);
+                        },
+                    ),
+                ));
+                row.spawn((
+                    button("Measure ×100", fonts),
+                    observe(
+                        |_: On<Activate>,
+                         mut session: ResMut<Session>,
+                         mut sfx: MessageWriter<Sfx>| {
+                            let mut rng = rand::rng();
+                            with_session(&mut session, |s| {
+                                measure_many(s, &mut rng);
+                                true
+                            });
+                            sfx.write(Sfx::Measure);
+                        },
+                    ),
+                ));
+                row.spawn(text(
+                    format!("Step {} / {}", session.cursor, n_columns),
+                    &fonts.mono,
+                    16.0,
+                    GOLD,
+                ));
+            });
+        controls.spawn(text(readout, &fonts.mono, 16.0, TEXT_DIM));
+    });
+}
+
+/// The measurement readout: the last single measurement and the histogram of the last x100 run.
+fn readout_text(session: &Session) -> String {
+    let n = session.circuit.n_qubits();
+    let mut lines = Vec::new();
+    if let Some(index) = session.last_measurement {
+        lines.push(format!("Measured {}", basis_label(index, n)));
+    }
+    if let Some(shots) = &session.shots {
+        let parts: Vec<String> = shots
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count > 0)
+            .map(|(index, count)| format!("{} {count}", basis_label(index, n)))
+            .collect();
+        lines.push(format!("{SHOTS} shots: {}", parts.join("  ")));
+    }
+    lines.join("\n")
+}
+
+/// Slot click: left places, removes or is refused; right removes. See [`click_slot`].
+fn on_slot_click(
+    click: On<PointerClick>,
+    slots: Query<&Slot>,
+    mut session: ResMut<Session>,
+    mut sfx: MessageWriter<Sfx>,
+) {
+    let Ok(slot) = slots.get(click.entity) else {
+        return;
+    };
+    let secondary = match click.button {
+        PointerButton::Primary => false,
+        PointerButton::Secondary => true,
+        PointerButton::Middle => return,
+    };
+    let outcome = click_slot(
+        session.bypass_change_detection(),
+        slot.col,
+        slot.qubit,
+        secondary,
+    );
+    if matches!(outcome, Some(Sfx::Place | Sfx::Remove)) {
+        session.set_changed();
+    }
+    if let Some(effect) = outcome {
+        sfx.write(effect);
+    }
+}
+
+/// Palette tile click: toggles the held piece.
+fn on_palette_click(
+    click: On<PointerClick>,
+    pieces: Query<&PalettePiece>,
+    mut session: ResMut<Session>,
+    mut sfx: MessageWriter<Sfx>,
+) {
+    if click.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(PalettePiece(piece)) = pieces.get(click.entity) else {
+        return;
+    };
+    let piece = *piece;
+    with_session(&mut session, |s| toggle_selection(s, piece));
+    sfx.write(Sfx::Click);
+}
+
+/// Shows the held piece as a translucent preview in the hovered slot.
+fn update_previews(
+    session: Res<Session>,
+    slots: Query<(&Slot, &Hovered)>,
+    mut previews: Query<
+        (&ChildOf, &mut Visibility, &mut BackgroundColor, &mut Text),
+        With<PreviewNode>,
+    >,
+) {
+    for (parent, mut visibility, mut background, mut label) in &mut previews {
+        let Ok((slot, hovered)) = slots.get(parent.parent()) else {
+            continue;
+        };
+        let preview = session
+            .selected
+            .filter(|&piece| hovered.get() && session.circuit.get(slot.col, slot.qubit) != piece);
+        let wanted = if preview.is_some() {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *visibility != wanted {
+            *visibility = wanted;
+        }
+        if let Some(piece) = preview {
+            let color = cell_color(piece).with_alpha(0.5);
+            if background.0 != color {
+                background.0 = color;
+            }
+            if label.0 != cell_label(piece) {
+                label.0 = cell_label(piece).to_owned();
+            }
+        }
+    }
+}
+
+/// Keyboard: H X Y Z S T C W pick a piece, arrows step the cursor, Backspace/Delete clear,
+/// M measures once. Esc is handled by the play screen.
+fn keyboard(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut session: ResMut<Session>,
+    mut sfx: MessageWriter<Sfx>,
+) {
+    const PIECE_KEYS: [KeyCode; 8] = [
+        KeyCode::KeyH,
+        KeyCode::KeyX,
+        KeyCode::KeyY,
+        KeyCode::KeyZ,
+        KeyCode::KeyS,
+        KeyCode::KeyT,
+        KeyCode::KeyC,
+        KeyCode::KeyW,
+    ];
+    for key in PIECE_KEYS {
+        if keys.just_pressed(key) {
+            if let Some(piece) = piece_for_key(key, &session.level.palette) {
+                with_session(&mut session, |s| select(s, Some(piece)));
+            }
+            break;
+        }
+    }
+    if keys.just_pressed(KeyCode::ArrowLeft) {
+        with_session(&mut session, |s| step_cursor(s, false));
+    }
+    if keys.just_pressed(KeyCode::ArrowRight) {
+        with_session(&mut session, |s| step_cursor(s, true));
+    }
+    let clear_pressed = keys.just_pressed(KeyCode::Backspace) || keys.just_pressed(KeyCode::Delete);
+    if clear_pressed && with_session(&mut session, clear_circuit) {
+        sfx.write(Sfx::Remove);
+    }
+    if keys.just_pressed(KeyCode::KeyM) {
+        let mut rng = rand::rng();
+        with_session(&mut session, |s| {
+            measure_once(s, &mut rng);
+            true
+        });
+        sfx.write(Sfx::Measure);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quantum::Level;
+
+    /// A two-wire, three-column session with an empty circuit and the given palette.
+    fn session(palette: Vec<Cell>) -> Session {
+        let level = Level {
+            id: "test".into(),
+            title: "Test".into(),
+            concept: String::new(),
+            lesson: String::new(),
+            goal: String::new(),
+            hint: String::new(),
+            qubits: 2,
+            columns: 3,
+            palette,
+            prep: Vec::new(),
+            solution: Vec::new(),
+            par: None,
+        };
+        let circuit = level.empty_circuit();
+        Session {
+            level_index: Some(0),
+            level,
+            circuit,
+            selected: None,
+            cursor: 3,
+            solved: false,
+            shots: None,
+            last_measurement: None,
+        }
+    }
+
+    fn h() -> Cell {
+        Cell::Gate(Gate::H)
+    }
+
+    #[test]
+    fn left_click_places_then_removes_the_held_piece() {
+        let mut s = session(vec![h()]);
+        s.selected = Some(h());
+        assert_eq!(click_slot(&mut s, 0, 1, false), Some(Sfx::Place));
+        assert_eq!(s.circuit.get(0, 1), h());
+        assert_eq!(click_slot(&mut s, 0, 1, false), Some(Sfx::Remove));
+        assert_eq!(s.circuit.get(0, 1), Cell::Empty);
+    }
+
+    #[test]
+    fn placing_a_different_piece_replaces_it() {
+        let mut s = session(vec![h(), Cell::Control]);
+        s.selected = Some(h());
+        click_slot(&mut s, 1, 0, false);
+        s.selected = Some(Cell::Control);
+        assert_eq!(click_slot(&mut s, 1, 0, false), Some(Sfx::Place));
+        assert_eq!(s.circuit.get(1, 0), Cell::Control);
+    }
+
+    #[test]
+    fn left_click_without_selection_removes_or_refuses() {
+        let mut s = session(vec![h()]);
+        assert_eq!(click_slot(&mut s, 0, 0, false), Some(Sfx::Error));
+        assert_eq!(s.circuit.gate_count(), 0);
+        s.circuit.set(2, 1, h());
+        assert_eq!(click_slot(&mut s, 2, 1, false), Some(Sfx::Remove));
+        assert_eq!(s.circuit.gate_count(), 0);
+    }
+
+    #[test]
+    fn right_click_removes_filled_slots_only() {
+        let mut s = session(vec![h()]);
+        s.selected = Some(h());
+        assert_eq!(click_slot(&mut s, 0, 0, true), None);
+        s.circuit.set(0, 0, h());
+        assert_eq!(click_slot(&mut s, 0, 0, true), Some(Sfx::Remove));
+        assert_eq!(s.circuit.get(0, 0), Cell::Empty);
+    }
+
+    #[test]
+    fn edits_reset_cursor_shots_and_measurement() {
+        let mut s = session(vec![h()]);
+        s.cursor = 0;
+        s.shots = Some(vec![1, 2, 3, 4]);
+        s.last_measurement = Some(2);
+        s.selected = Some(h());
+        click_slot(&mut s, 1, 1, false);
+        assert_eq!(s.cursor, 3);
+        assert!(s.shots.is_none());
+        assert!(s.last_measurement.is_none());
+    }
+
+    #[test]
+    fn out_of_range_and_no_op_edits_change_nothing() {
+        let mut s = session(vec![h()]);
+        s.cursor = 1;
+        s.selected = Some(h());
+        assert_eq!(click_slot(&mut s, 9, 0, false), None);
+        assert!(!edit_cell(&mut s, 0, 0, Cell::Empty));
+        assert_eq!(s.cursor, 1);
+        assert!(!clear_circuit(&mut s));
+        assert_eq!(s.cursor, 1);
+    }
+
+    #[test]
+    fn clear_empties_and_shows_whole_circuit() {
+        let mut s = session(vec![h()]);
+        s.circuit.set(0, 0, h());
+        s.cursor = 0;
+        assert!(clear_circuit(&mut s));
+        assert_eq!(s.circuit.gate_count(), 0);
+        assert_eq!(s.cursor, 3);
+    }
+
+    #[test]
+    fn toggle_and_select_behave() {
+        let mut s = session(vec![h()]);
+        toggle_selection(&mut s, h());
+        assert_eq!(s.selected, Some(h()));
+        toggle_selection(&mut s, h());
+        assert_eq!(s.selected, None);
+        assert!(select(&mut s, Some(h())));
+        assert!(!select(&mut s, Some(h())));
+    }
+
+    #[test]
+    fn cursor_steps_and_clamps() {
+        let mut s = session(vec![h()]);
+        assert!(set_cursor(&mut s, 0));
+        assert!(!step_cursor(&mut s, false));
+        assert!(step_cursor(&mut s, true));
+        assert_eq!(s.cursor, 1);
+        assert!(set_cursor(&mut s, usize::MAX));
+        assert_eq!(s.cursor, 3);
+        assert!(!step_cursor(&mut s, true));
+    }
+
+    #[test]
+    fn keys_only_select_palette_pieces() {
+        let palette = [h(), Cell::Control];
+        assert_eq!(piece_for_key(KeyCode::KeyH, &palette), Some(h()));
+        assert_eq!(piece_for_key(KeyCode::KeyC, &palette), Some(Cell::Control));
+        assert_eq!(piece_for_key(KeyCode::KeyX, &palette), None);
+        assert_eq!(piece_for_key(KeyCode::KeyW, &palette), None);
+        assert_eq!(piece_for_key(KeyCode::KeyM, &palette), None);
+        assert_eq!(
+            piece_for_key(KeyCode::KeyW, &[Cell::Swap]),
+            Some(Cell::Swap)
+        );
+    }
+
+    #[test]
+    fn connector_spans_involved_wires_of_a_valid_column() {
+        // The test session has two wires.
+        let mut s = session(vec![h(), Cell::Control, Cell::Swap]);
+        // Control on wire 0, gate on wire 1: spans 0..=1.
+        s.circuit.set(0, 0, Cell::Control);
+        s.circuit.set(0, 1, h());
+        assert_eq!(connector_span(&s.circuit, 0), Some((0, 1)));
+        // A gate alone needs no connector.
+        s.circuit.set(1, 1, h());
+        assert_eq!(connector_span(&s.circuit, 1), None);
+        // An invalid column (control with nothing to control) has no connector.
+        s.circuit.set(2, 0, Cell::Control);
+        assert_eq!(connector_span(&s.circuit, 2), None);
+        // A valid swap pair spans its two wires.
+        s.circuit.set(2, 0, Cell::Swap);
+        s.circuit.set(2, 1, Cell::Swap);
+        assert_eq!(connector_span(&s.circuit, 2), Some((0, 1)));
+    }
+
+    #[test]
+    fn invalid_columns_are_reported_in_order() {
+        let mut s = session(vec![h(), Cell::Swap]);
+        s.circuit.set(1, 0, Cell::Swap);
+        let bad = invalid_columns(&s.circuit);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].0, 1);
+    }
+
+    #[test]
+    fn measurements_do_not_touch_the_circuit() {
+        let mut s = session(vec![h()]);
+        s.circuit.set(0, 0, h());
+        let before = s.circuit.clone();
+        let mut rng = rand::rng();
+        measure_once(&mut s, &mut rng);
+        assert!(s.last_measurement.is_some());
+        measure_many(&mut s, &mut rng);
+        let shots = s.shots.clone().expect("shots recorded");
+        assert_eq!(shots.iter().sum::<usize>(), SHOTS);
+        assert_eq!(s.circuit, before);
+    }
+
+    #[test]
+    fn descriptions_and_shortcuts_cover_every_piece() {
+        for gate in Gate::ALL {
+            assert_eq!(shortcut(Cell::Gate(gate)), gate.label());
+            assert!(!description(Cell::Gate(gate)).is_empty());
+        }
+        assert_eq!(shortcut(Cell::Control), "C");
+        assert_eq!(shortcut(Cell::Swap), "W");
+        assert!(!description(Cell::Control).is_empty());
+        assert!(!description(Cell::Swap).is_empty());
+    }
 }

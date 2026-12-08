@@ -472,10 +472,15 @@ fn set_visibility(visibility: &mut Visibility, shown: bool) {
 
 fn play_escape(
     keys: Res<ButtonInput<KeyCode>>,
-    session: Res<Session>,
+    mut session: ResMut<Session>,
     mut next: ResMut<NextState<Screen>>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
+        // Esc first puts down a held palette piece; only otherwise does it leave the screen.
+        if session.selected.is_some() {
+            session.selected = None;
+            return;
+        }
         next.set(back_target(&session));
     }
 }
