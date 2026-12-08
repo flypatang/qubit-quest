@@ -664,7 +664,7 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
             })
             .with_children(|row| {
                 row.spawn((
-                    button("⏮", fonts),
+                    button("|◀", fonts),
                     observe(
                         |_: On<Activate>,
                          mut session: ResMut<Session>,
@@ -700,7 +700,7 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
                     ),
                 ));
                 row.spawn((
-                    button("⏭", fonts),
+                    button("▶|", fonts),
                     observe(
                         |_: On<Activate>,
                          mut session: ResMut<Session>,
