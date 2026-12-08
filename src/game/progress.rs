@@ -1,0 +1,136 @@
+//! Persistent record of which campaign levels the player has completed.
+
+use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+/// Name of the save file inside the data directory.
+const FILE_NAME: &str = "progress.ron";
+/// Sub-directory used under the platform data directory.
+const APP_DIR: &str = "qubit-quest";
+/// Environment variable that overrides the data directory (useful for tests).
+const DATA_DIR_VAR: &str = "QUBIT_QUEST_DATA_DIR";
+
+/// Completed level ids. Saved to disk whenever it changes.
+#[derive(Resource, Default)]
+pub struct Progress {
+    completed: HashSet<String>,
+    path: Option<PathBuf>,
+}
+
+/// On-disk form of [`Progress`].
+#[derive(Serialize, Deserialize, Default)]
+struct ProgressFile {
+    #[serde(default)]
+    completed: Vec<String>,
+}
+
+impl Progress {
+    /// Loads progress from the default location. A missing or unreadable file gives empty progress.
+    pub fn load() -> Self {
+        let path = data_file_path();
+        let completed = path.as_deref().and_then(read_completed).unwrap_or_default();
+        Progress { completed, path }
+    }
+
+    /// Whether the level with this id has been completed.
+    pub fn is_completed(&self, id: &str) -> bool {
+        self.completed.contains(id)
+    }
+
+    /// Records a level as completed. Does nothing if it already was.
+    pub fn mark_completed(&mut self, id: &str) {
+        if !self.completed.contains(id) {
+            self.completed.insert(id.to_owned());
+        }
+    }
+
+    /// Where progress is saved, or `None` if no data directory could be found (in-memory only).
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn to_file(&self) -> ProgressFile {
+        let mut completed: Vec<String> = self.completed.iter().cloned().collect();
+        completed.sort();
+        ProgressFile { completed }
+    }
+}
+
+/// The file progress is saved to: `$QUBIT_QUEST_DATA_DIR/progress.ron` if that variable is set,
+/// otherwise `$XDG_DATA_HOME/qubit-quest/progress.ron`, `$HOME/.local/share/qubit-quest/progress.ron`,
+/// or `%APPDATA%\qubit-quest\progress.ron` on Windows. `None` if none of these can be determined.
+pub fn data_file_path() -> Option<PathBuf> {
+    if let Some(dir) = non_empty_env(DATA_DIR_VAR) {
+        return Some(PathBuf::from(dir).join(FILE_NAME));
+    }
+    let base = if cfg!(windows) {
+        non_empty_env("APPDATA").map(PathBuf::from)
+    } else {
+        non_empty_env("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| non_empty_env("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    };
+    base.map(|b| b.join(APP_DIR).join(FILE_NAME))
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn read_completed(path: &Path) -> Option<HashSet<String>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            warn!("could not read progress from {}: {e}", path.display());
+            return None;
+        }
+    };
+    match ron::from_str::<ProgressFile>(&text) {
+        Ok(file) => Some(file.completed.into_iter().collect()),
+        Err(e) => {
+            warn!("ignoring unreadable progress file {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+fn save(progress: &Progress) {
+    let Some(path) = progress.path() else {
+        return;
+    };
+    let text = match ron::ser::to_string_pretty(&progress.to_file(), Default::default()) {
+        Ok(text) => text,
+        Err(e) => {
+            warn!("could not serialise progress: {e}");
+            return;
+        }
+    };
+    let result = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(path, text));
+    if let Err(e) = result {
+        warn!("could not save progress to {}: {e}", path.display());
+    }
+}
+
+/// Loads [`Progress`] at startup and saves it whenever it changes.
+pub struct ProgressPlugin;
+
+impl Plugin for ProgressPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(Progress::load())
+            .add_systems(Update, save_on_change.run_if(resource_changed::<Progress>));
+    }
+}
+
+fn save_on_change(progress: Res<Progress>) {
+    // The resource is also "changed" the frame it is inserted; nothing to save then.
+    if !progress.is_added() {
+        save(&progress);
+    }
+}

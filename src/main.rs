@@ -1,3 +1,25 @@
+//! Desktop entry point for Qubit Quest.
+
+use bevy::prelude::*;
+use qubit_quest::game::{GamePlugin, theme};
+
 fn main() {
-    println!("Hello, world!");
+    App::new()
+        .add_plugins(DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "Qubit Quest".into(),
+                resolution: (1280, 800).into(),
+                ..default()
+            }),
+            ..default()
+        }))
+        .add_plugins(GamePlugin)
+        .insert_resource(ClearColor(theme::BG))
+        .add_systems(Startup, spawn_camera)
+        .run();
+}
+
+/// The single 2D camera that draws all UI.
+fn spawn_camera(mut commands: Commands) {
+    commands.spawn(Camera2d);
 }

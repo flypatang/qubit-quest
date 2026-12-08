@@ -316,4 +316,39 @@ mod tests {
 
         assert!(LevelSet::from_ron_str("not ron at all (").is_err());
     }
+
+    #[test]
+    fn shipped_levels_are_solvable_and_consistent() {
+        let set = LevelSet::from_ron_str(include_str!("../../assets/levels/levels.ron"))
+            .expect("assets/levels/levels.ron must parse");
+        assert_eq!(set.levels.len(), 20);
+        for level in &set.levels {
+            // The reference solution, padded to the level's number of columns.
+            let mut columns = level.solution.clone();
+            columns.resize(level.columns, Vec::new());
+            let circuit = Circuit::from_columns(level.qubits, columns);
+            assert!(
+                level.is_solved_by(&circuit),
+                "level '{}': reference solution does not solve the level",
+                level.id
+            );
+            assert!(
+                !level.is_solved_by(&level.empty_circuit()),
+                "level '{}': the empty circuit already solves the level",
+                level.id
+            );
+            let gates = level
+                .solution
+                .iter()
+                .flatten()
+                .filter(|cell| **cell != Cell::Empty)
+                .count();
+            assert_eq!(
+                level.par,
+                Some(gates),
+                "level '{}': par should equal the number of non-Empty cells in the solution",
+                level.id
+            );
+        }
+    }
 }
