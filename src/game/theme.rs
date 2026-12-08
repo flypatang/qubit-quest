@@ -65,7 +65,14 @@ pub fn cell_label(cell: Cell) -> &'static str {
 pub fn cell_name(cell: Cell) -> &'static str {
     match cell {
         Cell::Empty => "Empty",
-        Cell::Gate(gate) => gate.name(),
+        Cell::Gate(gate) => match gate {
+            Gate::H => "Hadamard",
+            Gate::X => "Pauli-X",
+            Gate::Y => "Pauli-Y",
+            Gate::Z => "Pauli-Z",
+            Gate::S => "S gate",
+            Gate::T => "T gate",
+        },
         Cell::Control => "Control",
         Cell::Swap => "Swap",
     }

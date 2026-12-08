@@ -18,6 +18,13 @@ use bevy::{
 
 /// Pixels scrolled per wheel line.
 const LINE_HEIGHT: f32 = 21.0;
+/// Layout of the play screen at the 1280 px design width, in logical pixels.
+pub const WINDOW_W: f32 = 1280.0;
+pub const BODY_PAD: f32 = 12.0;
+pub const BODY_GAP: f32 = 12.0;
+pub const LESSON_W: f32 = 300.0;
+pub const VIZ_W: f32 = 380.0;
+pub const EDITOR_PAD: f32 = 16.0;
 
 /// Marker for the status line at the bottom of the screen.
 #[derive(Component)]
@@ -141,7 +148,9 @@ fn spawn_play_ui(commands: &mut Commands, session: &Session, fonts: Fonts) {
         DespawnOnExit(Screen::Play),
         Node {
             width: percent(100),
-            height: percent(100),
+            // Viewport units rather than percent: a percent height here resolved against the content,
+            // so the root grew past the window and pushed the status bar off the bottom.
+            height: vh(100),
             flex_direction: FlexDirection::Column,
             ..default()
         },
@@ -202,23 +211,29 @@ fn body(session: &Session, fonts: Fonts) -> impl Bundle + use<> {
         Node {
             width: percent(100),
             flex_grow: 1.0,
+            // Start from zero so the row takes exactly the height left over, whatever its content.
+            flex_basis: px(0),
             min_height: px(0),
             flex_direction: FlexDirection::Row,
-            column_gap: px(12),
-            padding: UiRect::all(px(12)),
+            column_gap: px(BODY_GAP),
+            padding: UiRect::all(px(BODY_PAD)),
             ..default()
         },
         children![
             lesson_panel(lesson, goal_heading, goal, hint, is_sandbox, fonts.clone()),
             (
                 EditorRoot,
+                WheelScroll,
+                Hovered::default(),
+                ScrollPosition::default(),
                 Node {
                     flex_grow: 1.0,
-                    height: percent(100),
                     min_width: px(0),
+                    min_height: px(0),
                     flex_direction: FlexDirection::Column,
-                    padding: UiRect::all(px(16)),
+                    padding: UiRect::all(px(EDITOR_PAD)),
                     border_radius: BorderRadius::all(px(12)),
+                    overflow: Overflow::scroll_y(),
                     ..default()
                 },
                 BackgroundColor(PANEL),
@@ -226,11 +241,12 @@ fn body(session: &Session, fonts: Fonts) -> impl Bundle + use<> {
             (
                 VizRoot,
                 Node {
-                    width: percent(30),
-                    height: percent(100),
+                    width: px(VIZ_W),
+                    flex_shrink: 0.0,
                     min_width: px(0),
+                    min_height: px(0),
                     flex_direction: FlexDirection::Column,
-                    padding: UiRect::all(px(16)),
+                    padding: UiRect::all(px(EDITOR_PAD)),
                     border_radius: BorderRadius::all(px(12)),
                     ..default()
                 },
@@ -259,9 +275,9 @@ fn lesson_panel(
         Hovered::default(),
         ScrollPosition::default(),
         Node {
-            width: percent(28),
-            height: percent(100),
-            min_width: px(0),
+            width: px(LESSON_W),
+            flex_shrink: 0.0,
+            min_height: px(0),
             flex_direction: FlexDirection::Column,
             padding: UiRect::all(px(18)),
             row_gap: px(12),
@@ -360,13 +376,11 @@ fn status_bar(fonts: Fonts) -> impl Bundle + use<> {
             ),
             (
                 NextLevelButton,
-                Visibility::Hidden,
                 primary_button("Next level", &fonts),
                 observe(next_level),
             ),
             (
                 CampaignDoneButton,
-                Visibility::Hidden,
                 primary_button("Back to menu", &fonts),
                 observe(|_: On<Activate>, mut next: ResMut<NextState<Screen>>| {
                     next.set(Screen::Menu);
@@ -403,7 +417,10 @@ fn detect_solution(
         session.bypass_change_detection().solved = solved;
         if solved {
             let id = session.level.id.clone();
-            progress.mark_completed(&id);
+            // Only mark when new: `mark_completed` needs a mutable borrow, which would rewrite the save file.
+            if !progress.is_completed(&id) {
+                progress.mark_completed(&id);
+            }
             sfx.write(Sfx::Success);
         }
     }
@@ -414,8 +431,8 @@ fn update_status_bar(
     session: Res<Session>,
     levels: Res<Levels>,
     mut status: Query<(&mut Text, &mut TextColor), With<StatusText>>,
-    mut next_button: Query<&mut Visibility, (With<NextLevelButton>, Without<CampaignDoneButton>)>,
-    mut done_button: Query<&mut Visibility, (With<CampaignDoneButton>, Without<NextLevelButton>)>,
+    mut next_button: Query<&mut Node, (With<NextLevelButton>, Without<CampaignDoneButton>)>,
+    mut done_button: Query<&mut Node, (With<CampaignDoneButton>, Without<NextLevelButton>)>,
 ) {
     let is_last = session.level_index.is_some_and(|i| i + 1 >= levels.0.len());
     let gates = session.circuit.gate_count();
@@ -435,7 +452,7 @@ fn update_status_bar(
         } else {
             "Solved!"
         };
-        (format!("✓ {headline}  {gates} gates (par {par})"), GREEN)
+        (format!("✓ {headline}  {gates} pieces (par {par})"), GREEN)
     } else {
         (format!("Goal: {}", session.level.goal), TEXT_DIM)
     };
@@ -451,22 +468,19 @@ fn update_status_bar(
 
     let show_next = session.solved && !session.is_sandbox() && !is_last;
     let show_done = session.solved && is_last;
-    for mut visibility in &mut next_button {
-        set_visibility(&mut visibility, show_next);
+    for mut node in &mut next_button {
+        set_shown(&mut node, show_next);
     }
-    for mut visibility in &mut done_button {
-        set_visibility(&mut visibility, show_done);
+    for mut node in &mut done_button {
+        set_shown(&mut node, show_done);
     }
 }
 
-fn set_visibility(visibility: &mut Visibility, shown: bool) {
-    let wanted = if shown {
-        Visibility::Inherited
-    } else {
-        Visibility::Hidden
-    };
-    if *visibility != wanted {
-        *visibility = wanted;
+/// Shows or hides a button by its layout display, so a hidden button takes no space.
+fn set_shown(node: &mut Node, shown: bool) {
+    let wanted = if shown { Display::Flex } else { Display::None };
+    if node.display != wanted {
+        node.display = wanted;
     }
 }
 

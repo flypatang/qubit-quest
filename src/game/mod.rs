@@ -16,7 +16,10 @@ pub mod theme;
 pub mod viz;
 
 use crate::quantum::{Cell, Circuit, Level, LevelSet, StateVector};
-use bevy::prelude::*;
+use bevy::{prelude::*, window::PrimaryWindow};
+
+/// The size the UI is designed for, in logical pixels. The UI scales with the window relative to it.
+pub const DESIGN_SIZE: Vec2 = Vec2::new(1280.0, 800.0);
 
 /// The top-level screens of the application.
 #[derive(States, Debug, Clone, Copy, Default, Eq, PartialEq, Hash)]
@@ -158,6 +161,21 @@ impl Plugin for GamePlugin {
                 editor::EditorPlugin,
                 viz::VizPlugin,
             ))
-            .add_systems(Update, theme::restyle_buttons);
+            .add_systems(Update, (theme::restyle_buttons, scale_ui));
+    }
+}
+
+/// Sets [`UiScale`] so the whole UI shrinks or grows with the primary window, clamped to 0.5..=3.0.
+/// Does nothing when there is no primary window (headless runs and the screenshot harness).
+fn scale_ui(windows: Query<&Window, With<PrimaryWindow>>, ui_scale: Option<ResMut<UiScale>>) {
+    let (Ok(window), Some(mut ui_scale)) = (windows.single(), ui_scale) else {
+        return;
+    };
+    let target = (window.width() / DESIGN_SIZE.x)
+        .min(window.height() / DESIGN_SIZE.y)
+        .clamp(0.5, 3.0);
+    // Compare first, so the resource is only marked changed when the window size really changed the scale.
+    if ui_scale.0 != target {
+        ui_scale.0 = target;
     }
 }

@@ -719,4 +719,79 @@ mod tests {
             assert!((0.0..1.0).contains(&u));
         }
     }
+
+    #[test]
+    fn controlled_gate_with_control_below_target() {
+        // Control on qubit 1 (bottom), X on qubit 0 (top). Only |01> and |11> have qubit 1 set.
+        let mut s = StateVector::zero(2);
+        s.apply_gate(Gate::X, 1, &[]);
+        s.apply_gate(Gate::X, 0, &[1]);
+        assert_c_close(s.amplitudes()[0b11], Complex::ONE);
+        // With the control at |0> nothing happens.
+        let mut t = StateVector::zero(2);
+        t.apply_gate(Gate::X, 0, &[1]);
+        assert_c_close(t.amplitudes()[0b00], Complex::ONE);
+    }
+
+    #[test]
+    fn non_adjacent_control_in_three_qubits() {
+        // Qubit 0 controls qubit 2, with qubit 1 untouched in between.
+        let mut s = StateVector::zero(3);
+        s.apply_gate(Gate::X, 0, &[]);
+        s.apply_gate(Gate::X, 2, &[0]);
+        assert_c_close(s.amplitudes()[0b101], Complex::ONE);
+        let mut t = StateVector::zero(3);
+        t.apply_gate(Gate::X, 2, &[0]);
+        assert_c_close(t.amplitudes()[0b000], Complex::ONE);
+    }
+
+    #[test]
+    fn non_adjacent_swap_moves_qubit_zero_to_qubit_two() {
+        // |100> with a swap of qubits 0 and 2 gives |001>.
+        let mut s = StateVector::zero(3);
+        s.apply_gate(Gate::X, 0, &[]);
+        s.apply_swap(0, 2, &[]);
+        assert_c_close(s.amplitudes()[0b001], Complex::ONE);
+    }
+
+    #[test]
+    fn bloch_and_purity_of_an_asymmetric_product_state() {
+        // Qubit 0 = |1>, qubit 1 = |+i> = (|0> + i|1>)/sqrt(2). Qubit 1 is pure.
+        let mut s = StateVector::zero(2);
+        s.apply_gate(Gate::X, 0, &[]);
+        s.apply_gate(Gate::H, 1, &[]);
+        s.apply_gate(Gate::S, 1, &[]);
+        let b = s.bloch_vector(1);
+        assert!(
+            close(b[0], 0.0) && close(b[1], 1.0) && close(b[2], 0.0),
+            "{b:?}"
+        );
+        assert!(close(s.purity(1), 1.0));
+        // Qubit 0 is |1>: Bloch (0, 0, -1), also pure.
+        let a = s.bloch_vector(0);
+        assert!(close(a[2], -1.0) && close(a[0], 0.0) && close(a[1], 0.0));
+        assert!(close(s.purity(0), 1.0));
+    }
+
+    #[test]
+    fn measuring_one_qubit_of_ghz_collapses_the_others() {
+        let ghz = StateVector::run(&circuit(
+            3,
+            vec![
+                vec![Cell::Gate(Gate::H)],
+                vec![Cell::Control, Cell::Gate(Gate::X)],
+                vec![Cell::Empty, Cell::Control, Cell::Gate(Gate::X)],
+            ],
+        ));
+        for seed in 0..20u64 {
+            let mut s = ghz.clone();
+            let mut r = StdRng::seed_from_u64(seed);
+            let outcome = s.measure_qubit(1, &mut r);
+            let expected = if outcome { 0b111 } else { 0b000 };
+            let probs = s.probabilities();
+            assert!(close(probs[expected], 1.0), "seed {seed}: {probs:?}");
+            assert!(close(s.prob_one(0), if outcome { 1.0 } else { 0.0 }));
+            assert!(close(s.prob_one(2), if outcome { 1.0 } else { 0.0 }));
+        }
+    }
 }

@@ -4,9 +4,10 @@
 //! `session.current_state()`, the goal is `session.target_state()`. Targets are recomputed only
 //! when the session changes; the Bloch arrows and bar heights then animate towards them each frame.
 //!
-//! The Bloch spheres are rendered by a second `Camera3d` into an off-screen texture that an
-//! `ImageNode` shows in the panel. Everything 3D lives on [`VIZ_LAYER`] so the main 2D camera never
-//! draws it.
+//! The Bloch spheres are rendered by a second, orthographic `Camera3d` into an off-screen texture
+//! that an `ImageNode` shows in the panel. The texture is exactly twice the displayed size, and the
+//! spheres are placed on the screen grid of [`BlochLayout`], so each qubit label (a grid of UI cells
+//! over the image) sits directly under its sphere. Everything 3D lives on [`VIZ_LAYER`].
 //!
 //! Bloch coordinate mapping (see [`bloch_to_bevy`]): Bloch +z (`|0>`, north pole) is Bevy +Y (up),
 //! Bloch +x (`|+>`) is Bevy +Z (towards the camera), Bloch +y (`|+i>`) is Bevy +X (to the right).
@@ -15,52 +16,68 @@ use super::theme::{ACCENT, GOLD, GREEN, MAGENTA, PANEL, TEXT, TEXT_DIM, WIRE, te
 use super::{Fonts, Screen, Session, VizRoot};
 use crate::quantum::{Complex, StateVector, basis_label};
 use bevy::{
-    camera::{Camera, PerspectiveProjection, Projection, RenderTarget, visibility::RenderLayers},
+    camera::{
+        Camera, OrthographicProjection, Projection, RenderTarget, ScalingMode,
+        visibility::RenderLayers,
+    },
+    core_pipeline::tonemapping::Tonemapping,
     input::mouse::{MouseScrollUnit, MouseWheel},
     picking::hover::Hovered,
     prelude::*,
     render::render_resource::TextureFormat,
     ui::{ScrollPosition, widget::ImageNode},
 };
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::f32::consts::PI;
 
-/// Render layer of the Bloch scene. Only the spheres' camera and lights draw it.
+/// Render layer of the Bloch scene. Only the spheres' camera draws it.
 const VIZ_LAYER: usize = 1;
-/// World distance between neighbouring sphere centres.
-const SPACING: f32 = 2.7;
-/// Radius of a Bloch sphere in world units.
-const SPHERE_R: f32 = 1.0;
-/// Extra room around the sphere grid when framing the camera.
-const MARGIN: f32 = 1.15;
-/// Vertical field of view of the Bloch camera, radians.
-const FOV_Y: f32 = 0.6;
+/// Inner width in logical pixels of the 380 px visualisation column (16 px padding on each side).
+pub const COLUMN_INNER_W: f32 = 348.0;
+/// Gap above each sphere inside its cell.
+const SPHERE_TOP: f32 = 6.0;
+/// Room below each sphere inside its cell, for the `q0` label.
+const LABEL_ROOM: f32 = 24.0;
 /// Height in logical pixels of the bar chart.
-const BAR_H: f32 = 150.0;
+const BAR_H: f32 = 120.0;
 /// Bar fraction used for the dim stub of an (almost) zero probability.
 const BASELINE_FRAC: f32 = 2.0 / BAR_H;
 /// Arrows shorter than this are replaced by a glowing dot at the centre.
 const ARROW_MIN: f32 = 0.02;
-/// Length of an arrow head in world units.
-const HEAD_LEN: f32 = 0.2;
+/// Length of an arrow head in world units (sphere radius is 1).
+const HEAD_LEN: f32 = 0.22;
+/// The head takes at most this fraction of a vector's length, so the shaft always has some length.
+const HEAD_FRACTION: f32 = 0.6;
 /// How quickly animated values approach their targets, per second (about 0.25 s to settle).
 const ANIM_RATE: f32 = 12.0;
 /// How long the outline of a measured column stays bright, seconds.
 const FLASH_SECS: f32 = 1.5;
-const SHAFT_R: f32 = 0.035;
-const HEAD_R: f32 = 0.09;
-const GHOST_SHAFT_R: f32 = 0.012;
-const GHOST_HEAD_R: f32 = 0.05;
-const RING_R: f32 = 0.008;
-const AXIS_R: f32 = 0.006;
-const POLE_R: f32 = 0.08;
-const DOT_R: f32 = 0.07;
-/// Labels under the phase legend swatches: phases 0, π/2, π, 3π/2.
-const PHASE_LABELS: [&str; 4] = ["0", "π/2", "π", "3π/2"];
-/// Width in logical pixels of the bar chart, also the Bloch texture width.
-const TEX_W: u32 = 320;
+/// Gold arrow: a thick shaft with a broad cone head.
+const SHAFT_R: f32 = 0.045;
+const HEAD_R: f32 = 0.11;
+/// Green target arrow: clearly thinner than the gold one.
+const GHOST_SHAFT_R: f32 = 0.02;
+const GHOST_HEAD_R: f32 = 0.06;
+/// Equator ring, meridians and axis lines, as tube radii in world units.
+const EQUATOR_R: f32 = 0.012;
+const MERIDIAN_R: f32 = 0.008;
+const AXIS_R: f32 = 0.005;
+/// The translucent shell is slightly inside the rings so that the rings are never z-fought.
+const SHELL_R: f32 = 0.98;
+const POLE_R: f32 = 0.1;
+/// The dot shown for a maximally entangled (zero-length) Bloch vector.
+const DOT_R: f32 = 0.09;
+/// Viewing direction: 20 degrees above the grid and 25 degrees to the side.
+const VIEW_ELEVATION: f32 = 20.0 * PI / 180.0;
+const VIEW_AZIMUTH: f32 = 25.0 * PI / 180.0;
+/// Distance of the orthographic camera from the origin. Any value works; it only sets clipping.
+const CAMERA_DIST: f32 = 10.0;
+/// Phase legend: the squares that carry a label, and the label itself.
+const PHASE_LABELS: [(usize, &str); 4] = [(0, "0"), (2, "π/2"), (4, "π"), (6, "3π/2")];
+/// Number of squares in the phase legend (phases 0, π/4, ..., 7π/4).
+const PHASE_SQUARES: usize = 8;
 
 // ---------------------------------------------------------------------------------------------
-// Pure maths (unit tested below)
+// Pure maths and formatting (unit tested below)
 // ---------------------------------------------------------------------------------------------
 
 /// The arrangement of `n` spheres as `(columns, rows)`: one row up to three qubits, 2x2 for four.
@@ -73,45 +90,105 @@ pub fn grid_shape(n: usize) -> (usize, usize) {
     }
 }
 
-/// The world-space centre of sphere `i` out of `n`, with the grid centred on the origin.
-/// Qubit 0 is top-left; the grid lies in the z = 0 plane.
-pub fn sphere_centre(i: usize, n: usize) -> Vec3 {
-    let (cols, rows) = grid_shape(n);
-    let (col, row) = (i % cols, i / cols);
-    let x = (col as f32 - (cols as f32 - 1.0) / 2.0) * SPACING;
-    let y = ((rows as f32 - 1.0) / 2.0 - row as f32) * SPACING;
-    Vec3::new(x, y, 0.0)
+/// How the Bloch spheres of an `n`-qubit register are laid out in the column, in logical pixels.
+///
+/// The block is a grid of equal cells. Each cell holds one sphere, centred horizontally, with the
+/// qubit label in the strip below it. The sphere centres are the cell centres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlochLayout {
+    /// Number of columns of cells.
+    pub cols: usize,
+    /// Number of rows of cells.
+    pub rows: usize,
+    /// Diameter of each sphere.
+    pub sphere_px: f32,
 }
 
-/// Pixel size of the off-screen texture for `n` qubits.
-pub fn texture_size(n: usize) -> (u32, u32) {
-    if grid_shape(n).1 == 1 {
-        (TEX_W, 150)
-    } else {
-        (TEX_W, 240)
+impl BlochLayout {
+    /// The layout for `n` qubits. Spheres shrink as the register grows, to fit the column.
+    pub fn for_qubits(n: usize) -> Self {
+        let (cols, rows) = grid_shape(n);
+        let sphere_px = match n {
+            0 | 1 => 210.0,
+            2 => 160.0,
+            3 => 108.0,
+            _ => 150.0,
+        };
+        BlochLayout {
+            cols,
+            rows,
+            sphere_px,
+        }
+    }
+
+    /// Width of one cell.
+    pub fn cell_w(&self) -> f32 {
+        COLUMN_INNER_W / self.cols as f32
+    }
+
+    /// Height of one cell: the sphere, its margins, and the label strip.
+    pub fn cell_h(&self) -> f32 {
+        SPHERE_TOP + self.sphere_px + LABEL_ROOM
+    }
+
+    /// The displayed size of the whole block in logical pixels.
+    pub fn size(&self) -> Vec2 {
+        Vec2::new(COLUMN_INNER_W, self.cell_h() * self.rows as f32)
+    }
+
+    /// The pixel size of the render texture: twice the displayed size, for crisp lines.
+    pub fn texture_size(&self) -> (u32, u32) {
+        let s = self.size() * 2.0;
+        (s.x.round() as u32, s.y.round() as u32)
+    }
+
+    /// Logical pixels per world unit. The sphere has radius 1 in world units.
+    pub fn px_per_unit(&self) -> f32 {
+        self.sphere_px / 2.0
+    }
+
+    /// The centre of sphere `i` in logical pixels, with the origin at the top-left of the block.
+    pub fn centre_px(&self, i: usize) -> Vec2 {
+        let (col, row) = (i % self.cols, i / self.cols);
+        Vec2::new(
+            (col as f32 + 0.5) * self.cell_w(),
+            row as f32 * self.cell_h() + SPHERE_TOP + self.sphere_px / 2.0,
+        )
+    }
+
+    /// The world-space centre of sphere `i`. The spheres lie in the plane through the origin that
+    /// is perpendicular to the view direction, so an orthographic camera shows them exactly on the
+    /// grid above, all at the same size.
+    pub fn centre_world(&self, i: usize, view: Quat) -> Vec3 {
+        let size = self.size();
+        let p = self.centre_px(i);
+        let rel = Vec2::new(p.x - size.x / 2.0, size.y / 2.0 - p.y) / self.px_per_unit();
+        view * Vec3::new(rel.x, rel.y, 0.0)
     }
 }
 
-/// The Bloch camera: looks at the origin from slightly above and to the side, far enough that
-/// the whole grid fits the texture of the given aspect ratio.
-pub fn camera_transform(n: usize, aspect: f32) -> Transform {
-    let (cols, rows) = grid_shape(n);
-    let half_w = (cols as f32 - 1.0) * SPACING / 2.0 + SPHERE_R * MARGIN;
-    let half_h = (rows as f32 - 1.0) * SPACING / 2.0 + SPHERE_R * MARGIN;
-    let t = (FOV_Y / 2.0).tan();
-    let dist = (half_h / t).max(half_w / (aspect * t));
-    let eye = Vec3::new(0.35, 0.3, 1.0).normalize() * dist;
-    Transform::from_translation(eye).looking_at(Vec3::ZERO, Vec3::Y)
+/// The Bloch camera: looks at the origin from 20 degrees above and 25 degrees to the side.
+pub fn camera_transform() -> Transform {
+    let dir = Vec3::new(
+        VIEW_AZIMUTH.sin() * VIEW_ELEVATION.cos(),
+        VIEW_ELEVATION.sin(),
+        VIEW_AZIMUTH.cos() * VIEW_ELEVATION.cos(),
+    );
+    Transform::from_translation(dir * CAMERA_DIST).looking_at(Vec3::ZERO, Vec3::Y)
 }
 
-/// Projects a world point through the Bloch camera to normalised texture coordinates in `0..=1`
-/// (origin top-left), used to place the qubit labels over the spheres.
-pub fn project_uv(point: Vec3, camera: &Transform, aspect: f32) -> Vec2 {
-    let local = camera.to_matrix().inverse().transform_point3(point);
-    let depth = -local.z;
-    let t = (FOV_Y / 2.0).tan();
-    let ndc = Vec2::new(local.x / depth / (t * aspect), local.y / depth / t);
-    Vec2::new((ndc.x + 1.0) / 2.0, (1.0 - ndc.y) / 2.0)
+/// The orthographic projection that frames the whole block of `layout`, one texel per 1/2 pixel.
+pub fn bloch_projection(layout: &BlochLayout) -> OrthographicProjection {
+    let size = layout.size() / layout.px_per_unit();
+    OrthographicProjection {
+        scaling_mode: ScalingMode::Fixed {
+            width: size.x,
+            height: size.y,
+        },
+        near: 0.1,
+        far: 100.0,
+        ..OrthographicProjection::default_3d()
+    }
 }
 
 /// Maps a Bloch vector `(x, y, z)` to Bevy coordinates.
@@ -127,13 +204,16 @@ pub fn bloch_to_bevy(b: [f64; 3]) -> Vec3 {
 pub struct ArrowPose {
     /// Shaft transform for the unit-height cylinder mesh.
     pub shaft: Transform,
-    /// Head transform for the cone mesh, whose height is [`HEAD_LEN`].
+    /// Head transform for the cone mesh, whose height is [`HEAD_LEN`] before scaling.
     pub head: Transform,
     /// True when the vector is too short to draw: show only the centre dot.
     pub short: bool,
 }
 
 /// The pose of an arrow from the centre to `v`, so that the tip of the head is exactly at `v`.
+///
+/// Long vectors get a full-size head. A short vector gets a proportionally smaller head (the whole
+/// cone is scaled), so that the shaft never has zero length and every scale stays finite and positive.
 pub fn arrow_pose(v: Vec3) -> ArrowPose {
     let len = v.length();
     if len < ARROW_MIN {
@@ -145,7 +225,9 @@ pub fn arrow_pose(v: Vec3) -> ArrowPose {
     }
     let dir = v / len;
     let rotation = Quat::from_rotation_arc(Vec3::Y, dir);
-    let shaft_len = (len - HEAD_LEN).max(0.0);
+    let head_len = (len * HEAD_FRACTION).min(HEAD_LEN);
+    let head_scale = head_len / HEAD_LEN;
+    let shaft_len = len - head_len;
     ArrowPose {
         shaft: Transform {
             translation: dir * shaft_len / 2.0,
@@ -153,9 +235,9 @@ pub fn arrow_pose(v: Vec3) -> ArrowPose {
             scale: Vec3::new(1.0, shaft_len, 1.0),
         },
         head: Transform {
-            translation: dir * (shaft_len + HEAD_LEN / 2.0),
+            translation: dir * (shaft_len + head_len / 2.0),
             rotation,
-            scale: Vec3::ONE,
+            scale: Vec3::splat(head_scale),
         },
         short: false,
     }
@@ -183,6 +265,16 @@ pub fn phase_hue(arg: f64) -> f32 {
     (200.0 + arg.to_degrees() as f32).rem_euclid(360.0)
 }
 
+/// The phase of amplitude `index` relative to the reference state: the first basis state whose
+/// probability is at least 0.001 (the same convention as [`format_state`]). A global phase therefore
+/// never changes the colours, and the reference bar itself is always phase 0 (the neutral hue).
+pub fn relative_arg(amps: &[Complex], index: usize) -> f64 {
+    match amps.iter().find(|a| a.norm_sqr() >= 0.001) {
+        Some(reference) => (amps[index] * reference.conj()).arg(),
+        None => amps[index].arg(),
+    }
+}
+
 /// The colour of a bar for an amplitude phase `arg` (radians).
 pub fn phase_color(arg: f64) -> Color {
     Color::hsl(phase_hue(arg), 0.85, 0.6)
@@ -197,14 +289,23 @@ pub fn bar_fraction(p: f64) -> f32 {
     }
 }
 
-/// The per-qubit summary line, e.g. `q0  P(1) = 50%   purity 1.00`.
-pub fn qubit_summary(q: usize, p_one: f64, purity: f64) -> String {
-    format!("q{q}  P(1) = {:.0}%   purity {purity:.2}", p_one * 100.0)
+/// The per-qubit line without its tag, e.g. `q0   P(1) = 50%`.
+pub fn qubit_summary(q: usize, p_one: f64) -> String {
+    format!("q{q}   P(1) = {:.0}%", p_one * 100.0)
 }
 
 /// Whether a single qubit's purity says it is entangled with the rest of the register.
 pub fn is_entangled(purity: f64) -> bool {
     purity < 0.99
+}
+
+/// The tag at the end of a qubit's line: `entangled` or `pure`.
+pub fn qubit_tag(purity: f64) -> &'static str {
+    if is_entangled(purity) {
+        "entangled"
+    } else {
+        "pure"
+    }
 }
 
 /// Whether the circuit's final state matches the goal closely enough to count as solved visually.
@@ -217,10 +318,71 @@ pub fn match_text(fidelity: f64) -> String {
     format!("match with goal: {:.0}%", fidelity * 100.0)
 }
 
-/// Replaces the alpha of a colour.
-fn fade(c: Color, alpha: f32) -> Color {
-    let c = c.to_srgba();
-    Color::srgba(c.red, c.green, c.blue, alpha)
+/// Rounds to two decimals, and maps `-0.00` to `0.0`.
+fn round2(x: f64) -> f64 {
+    let r = (x * 100.0).round() / 100.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+/// One term of a state in ket notation, e.g. `0.71|0⟩`, `− 0.71i|1⟩` or `+ (0.50+0.50i)|1⟩`.
+///
+/// `first` drops the leading `+`. Real and imaginary parts are rounded to two decimals; a part that
+/// rounds to zero is left out. `c` must not be negligible, so at least one part is non-zero.
+fn format_term(c: Complex, index: usize, n: usize, first: bool) -> String {
+    let (re, im) = (round2(c.re), round2(c.im));
+    let ket = format!("|{}⟩", basis_label(index, n));
+    let (negative, body) = match (re == 0.0, im == 0.0) {
+        (false, true) => (re < 0.0, format!("{:.2}", re.abs())),
+        (true, false) => (im < 0.0, format!("{:.2}i", im.abs())),
+        _ => {
+            let re_sign = if re < 0.0 { "−" } else { "" };
+            let im_sign = if im < 0.0 { "−" } else { "+" };
+            let body = format!("({re_sign}{:.2}{im_sign}{:.2}i)", re.abs(), im.abs());
+            (false, body)
+        }
+    };
+    let prefix = match (first, negative) {
+        (true, false) => String::new(),
+        (true, true) => "−".to_owned(),
+        (false, false) => " + ".to_owned(),
+        (false, true) => " − ".to_owned(),
+    };
+    format!("{prefix}{body}{ket}")
+}
+
+/// The state in ket notation, e.g. `0.71|00⟩ + 0.71|11⟩` or `0.71|0⟩ − 0.71|1⟩`.
+///
+/// The global phase is removed by rotating the state so that its first non-zero amplitude is real
+/// and positive. Terms with probability below 0.001 are left out. Amplitudes are shown to two
+/// decimals. More than eight terms show the first eight followed by ` + …`.
+pub fn format_state(state: &StateVector) -> String {
+    const MAX_TERMS: usize = 8;
+    let n = state.n_qubits();
+    let amps = state.amplitudes();
+    let phase = amps
+        .iter()
+        .find(|a| a.norm_sqr() > 1e-12)
+        .map_or(Complex::ONE, |a| {
+            let r = a.norm();
+            Complex::new(a.re / r, -a.im / r)
+        });
+    let shown: Vec<(usize, Complex)> = amps
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.norm_sqr() >= 0.001)
+        .map(|(i, a)| (i, *a * phase))
+        .collect();
+    if shown.is_empty() {
+        return "0".to_owned();
+    }
+    let mut out = String::new();
+    for (k, (index, c)) in shown.iter().take(MAX_TERMS).enumerate() {
+        out.push_str(&format_term(*c, *index, n, k == 0));
+    }
+    if shown.len() > MAX_TERMS {
+        out.push_str(" + …");
+    }
+    out
 }
 
 /// The font size of the bar labels for `n` qubits, so that the columns fit the chart width.
@@ -233,12 +395,26 @@ fn label_size(n: usize) -> f32 {
     }
 }
 
-/// The ket label of a bar. With 16 columns there is no room for brackets.
+/// The gap between bar columns: tighter for 16 columns.
+fn bar_gap(n: usize) -> f32 {
+    if n >= 4 { 1.0 } else { 3.0 }
+}
+
+/// The ket label of a bar. Up to four states use `|00⟩`; eight and sixteen use plain digits.
 fn ket_label(index: usize, n: usize) -> String {
-    if n >= 4 {
-        basis_label(index, n)
-    } else {
+    if n <= 2 {
         format!("|{}⟩", basis_label(index, n))
+    } else {
+        basis_label(index, n)
+    }
+}
+
+/// The percentage under a bar. Sixteen columns have no room for the `%` sign.
+fn percent_label(p: f64, n: usize) -> String {
+    if n >= 4 {
+        format!("{:.0}", p * 100.0)
+    } else {
+        format!("{:.0}%", p * 100.0)
     }
 }
 
@@ -288,6 +464,8 @@ struct BlochArrow {
 /// Animated display values. Targets are refreshed on session changes; the `*_now` values follow them.
 #[derive(Resource)]
 struct VizState {
+    /// The off-screen texture the Bloch camera draws into. Removed from the assets on leaving Play.
+    target: Handle<Image>,
     bloch_now: Vec<Vec3>,
     bloch_target: Vec<Vec3>,
     ghost: Option<Vec<Vec3>>,
@@ -323,9 +501,10 @@ impl Snapshot {
 }
 
 impl VizState {
-    fn new(session: &Session) -> Self {
+    fn new(session: &Session, target: Handle<Image>) -> Self {
         let snap = Snapshot::of(session);
         VizState {
+            target,
             bloch_now: snap.bloch.clone(),
             bloch_target: snap.bloch,
             ghost: snap.ghost,
@@ -345,11 +524,35 @@ impl VizState {
         self.bloch_target = snap.bloch;
         self.ghost = snap.ghost;
         self.bar_target = snap.bars;
-        self.measured = session.last_measurement;
-        if self.measured.is_some() {
+        // Flash only when a measurement result appears or changes, not on every session edit.
+        if session.last_measurement.is_some() && session.last_measurement != self.measured {
             self.flash = 1.0;
         }
+        self.measured = session.last_measurement;
     }
+}
+
+/// One kind of Bloch-scene piece: a mesh with its material.
+#[derive(Clone)]
+struct Part {
+    mesh: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
+}
+
+/// The meshes and materials of the Bloch scene. Created once at startup and shared by every visit.
+#[derive(Resource)]
+struct BlochAssets {
+    shell: Part,
+    equator: Part,
+    meridian: Part,
+    axis: Part,
+    north: Part,
+    south: Part,
+    shaft: Part,
+    head: Part,
+    dot: Part,
+    ghost_shaft: Part,
+    ghost_head: Part,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -361,18 +564,132 @@ pub struct VizPlugin;
 
 impl Plugin for VizPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
-            Update,
-            (spawn_viz, refresh_viz, animate_viz)
-                .chain()
-                .run_if(in_state(Screen::Play))
-                .run_if(resource_exists::<Session>),
-        )
-        .add_systems(OnExit(Screen::Play), |mut commands: Commands| {
-            commands.remove_resource::<VizState>();
-        })
-        .add_systems(Update, wheel_scroll);
+        app.add_systems(Startup, init_bloch_assets)
+            .add_systems(
+                Update,
+                (spawn_viz, refresh_viz, animate_viz)
+                    .chain()
+                    .run_if(in_state(Screen::Play))
+                    .run_if(resource_exists::<Session>),
+            )
+            .add_systems(
+                OnExit(Screen::Play),
+                |mut commands: Commands,
+                 state: Option<Res<VizState>>,
+                 mut images: ResMut<Assets<Image>>| {
+                    // The render target is made once per visit; free it when the visit ends.
+                    if let Some(state) = state {
+                        images.remove(state.target.id());
+                    }
+                    commands.remove_resource::<VizState>();
+                },
+            )
+            .add_systems(Update, wheel_scroll);
     }
+}
+
+/// A mesh and material pair, with the material as a plain unlit colour.
+fn part(
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    mesh: impl Into<Mesh>,
+    material: StandardMaterial,
+) -> Part {
+    Part {
+        mesh: meshes.add(mesh),
+        material: materials.add(material),
+    }
+}
+
+/// An unlit, opaque colour: the Bloch scene ignores lighting so every part reads the same.
+fn unlit(color: Color) -> StandardMaterial {
+    StandardMaterial {
+        base_color: color,
+        unlit: true,
+        ..default()
+    }
+}
+
+/// An unlit, see-through colour that is visible from both sides.
+fn translucent(color: Color) -> StandardMaterial {
+    StandardMaterial {
+        base_color: color,
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        cull_mode: None,
+        ..default()
+    }
+}
+
+/// Creates the Bloch meshes and materials once.
+fn init_bloch_assets(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let (m, mat) = (&mut meshes, &mut materials);
+    let assets = BlochAssets {
+        shell: part(
+            m,
+            mat,
+            Sphere::new(SHELL_R).mesh().uv(32, 18),
+            // Additive, so the shell brightens what is behind it instead of tinting the arrow.
+            StandardMaterial {
+                base_color: Color::srgba(0.10, 0.22, 0.50, 0.2),
+                alpha_mode: AlphaMode::Add,
+                unlit: true,
+                cull_mode: None,
+                ..default()
+            },
+        ),
+        equator: part(
+            m,
+            mat,
+            Torus::new(1.0 - EQUATOR_R, 1.0 + EQUATOR_R),
+            unlit(ACCENT),
+        ),
+        meridian: part(
+            m,
+            mat,
+            Torus::new(1.0 - MERIDIAN_R, 1.0 + MERIDIAN_R),
+            unlit(WIRE),
+        ),
+        axis: part(m, mat, Cylinder::new(AXIS_R, 2.2), unlit(WIRE)),
+        north: part(m, mat, Sphere::new(POLE_R).mesh().uv(12, 8), unlit(TEXT)),
+        south: part(
+            m,
+            mat,
+            Sphere::new(POLE_R).mesh().uv(12, 8),
+            unlit(Color::srgb(0.45, 0.47, 0.55)),
+        ),
+        shaft: part(m, mat, Cylinder::new(SHAFT_R, 1.0), unlit(GOLD)),
+        head: part(
+            m,
+            mat,
+            Cone {
+                radius: HEAD_R,
+                height: HEAD_LEN,
+            },
+            unlit(GOLD),
+        ),
+        dot: part(m, mat, Sphere::new(DOT_R).mesh().uv(16, 10), unlit(MAGENTA)),
+        ghost_shaft: part(
+            m,
+            mat,
+            Cylinder::new(GHOST_SHAFT_R, 1.0),
+            translucent(Color::srgba(0.02, 0.84, 0.63, 0.5)),
+        ),
+        ghost_head: part(
+            m,
+            mat,
+            Cone {
+                radius: GHOST_HEAD_R,
+                height: HEAD_LEN,
+            },
+            translucent(Color::srgba(0.02, 0.84, 0.63, 0.5)),
+        ),
+    };
+    commands.insert_resource(assets);
 }
 
 /// Builds the 3D scene and the UI of a freshly added [`VizRoot`].
@@ -381,42 +698,29 @@ fn spawn_viz(
     roots: Query<Entity, Added<VizRoot>>,
     session: Option<Res<Session>>,
     fonts: Option<Res<Fonts>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    assets: Option<Res<BlochAssets>>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    let (Some(session), Some(fonts)) = (session, fonts) else {
+    let (Some(session), Some(fonts), Some(assets)) = (session, fonts, assets) else {
         return;
     };
     for root in &roots {
         let n = session.current_state().n_qubits();
-        let (tw, th) = texture_size(n);
-        let aspect = tw as f32 / th as f32;
+        let layout = BlochLayout::for_qubits(n);
+        let (tw, th) = layout.texture_size();
         let target = images.add(Image::new_target_texture(
             tw,
             th,
             TextureFormat::Rgba8Unorm,
             Some(TextureFormat::Rgba8UnormSrgb),
         ));
-        let camera = camera_transform(n, aspect);
-        spawn_scene(
-            &mut commands,
-            &mut meshes,
-            &mut materials,
-            (&target, &camera, aspect),
-            n,
-        );
+        let camera = camera_transform();
+        spawn_scene(&mut commands, &assets, &target, &layout, &camera, n);
 
-        let labels: Vec<Vec2> = (0..n)
-            .map(|q| project_uv(sphere_centre(q, n), &camera, aspect))
-            .collect();
-        // Pixels per world unit at the sphere plane, to hang each label just below its sphere.
-        let px_per_unit = (th as f32 / 2.0) / (camera.translation.length() * (FOV_Y / 2.0).tan());
-        let label_dy = px_per_unit * SPHERE_R + 3.0;
-
-        let state = VizState::new(&session);
+        let state = VizState::new(&session, target.clone());
         let mut dynamic = Entity::PLACEHOLDER;
         let fonts_ref = &fonts;
+        let size = layout.size();
         commands.entity(root).with_children(|p| {
             p.spawn((
                 VizScroll,
@@ -427,7 +731,7 @@ fn spawn_viz(
                     flex_grow: 1.0,
                     min_height: px(0),
                     flex_direction: FlexDirection::Column,
-                    row_gap: px(10),
+                    row_gap: px(6),
                     overflow: Overflow::scroll_y(),
                     ..default()
                 },
@@ -435,8 +739,8 @@ fn spawn_viz(
             .with_children(|c| {
                 c.spawn(text("QUBITS", &fonts_ref.bold, 13.0, ACCENT));
                 c.spawn(Node {
-                    width: percent(100),
-                    height: px(th as f32),
+                    width: px(size.x),
+                    height: px(size.y),
                     flex_shrink: 0.0,
                     ..default()
                 })
@@ -444,14 +748,46 @@ fn spawn_viz(
                     b.spawn((
                         ImageNode::new(target.clone()),
                         Node {
+                            position_type: PositionType::Absolute,
+                            left: px(0),
+                            top: px(0),
                             width: percent(100),
                             height: percent(100),
                             ..default()
                         },
                     ));
-                    for (q, uv) in labels.iter().enumerate() {
-                        b.spawn(qubit_label(q, *uv, label_dy, &fonts_ref.bold));
-                    }
+                    // One equal-width cell per sphere, in the same grid as the spheres, so each
+                    // label is centred directly under its sphere.
+                    b.spawn(Node {
+                        position_type: PositionType::Absolute,
+                        left: px(0),
+                        top: px(0),
+                        width: percent(100),
+                        height: percent(100),
+                        display: Display::Grid,
+                        grid_template_columns: RepeatedGridTrack::flex(layout.cols as u16, 1.0),
+                        grid_template_rows: RepeatedGridTrack::px(
+                            layout.rows as u16,
+                            layout.cell_h(),
+                        ),
+                        ..default()
+                    })
+                    .with_children(|g| {
+                        for q in 0..n {
+                            g.spawn((
+                                Node {
+                                    justify_content: JustifyContent::Center,
+                                    align_items: AlignItems::End,
+                                    padding: UiRect {
+                                        bottom: px(2),
+                                        ..default()
+                                    },
+                                    ..default()
+                                },
+                                children![text(format!("q{q}"), &fonts_ref.bold, 12.0, TEXT)],
+                            ));
+                        }
+                    });
                 });
                 dynamic = c
                     .spawn((
@@ -459,7 +795,7 @@ fn spawn_viz(
                         Node {
                             width: percent(100),
                             flex_direction: FlexDirection::Column,
-                            row_gap: px(8),
+                            row_gap: px(6),
                             ..default()
                         },
                     ))
@@ -600,15 +936,10 @@ fn wheel_scroll(
 // ---------------------------------------------------------------------------------------------
 
 /// A 3D mesh entity placed at `centre` plus its local transform, on the Bloch layer.
-fn scene_part(
-    mesh: Handle<Mesh>,
-    material: Handle<StandardMaterial>,
-    local: Transform,
-    centre: Vec3,
-) -> impl Bundle + use<> {
+fn scene_part(part: &Part, local: Transform, centre: Vec3) -> impl Bundle + use<> {
     (
-        Mesh3d(mesh),
-        MeshMaterial3d(material),
+        Mesh3d(part.mesh.clone()),
+        MeshMaterial3d(part.material.clone()),
         Transform {
             translation: local.translation + centre,
             ..local
@@ -618,12 +949,13 @@ fn scene_part(
     )
 }
 
-/// Spawns the Bloch camera, its light, and every sphere part for `n` qubits.
+/// Spawns the Bloch camera and every sphere part for `n` qubits.
 fn spawn_scene(
     commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    (target, camera, aspect): (&Handle<Image>, &Transform, f32),
+    assets: &BlochAssets,
+    target: &Handle<Image>,
+    layout: &BlochLayout,
+    camera: &Transform,
     n: usize,
 ) {
     commands.spawn((
@@ -633,100 +965,40 @@ fn spawn_scene(
             clear_color: PANEL.into(),
             ..default()
         },
+        // No tone mapping: it would desaturate the gold arrow towards beige.
+        Tonemapping::None,
+        bevy::render::view::DebandDither::Disabled,
         RenderTarget::Image(target.clone().into()),
-        Projection::Perspective(PerspectiveProjection {
-            fov: FOV_Y,
-            aspect_ratio: aspect,
-            ..default()
-        }),
+        Projection::Orthographic(bloch_projection(layout)),
         *camera,
         RenderLayers::layer(VIZ_LAYER),
         DespawnOnExit(Screen::Play),
     ));
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 2500.0,
-            ..default()
-        },
-        Transform::from_xyz(2.0, 4.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
-        RenderLayers::layer(VIZ_LAYER),
-        DespawnOnExit(Screen::Play),
-    ));
-
-    let shell = meshes.add(Sphere::new(SPHERE_R).mesh().uv(32, 18));
-    let ring = meshes.add(Torus::new(SPHERE_R - RING_R, SPHERE_R + RING_R));
-    let axis = meshes.add(Cylinder::new(AXIS_R, 2.2));
-    let pole = meshes.add(Sphere::new(POLE_R).mesh().uv(12, 8));
-    let shaft = meshes.add(Cylinder::new(SHAFT_R, 1.0));
-    let head = meshes.add(Cone {
-        radius: HEAD_R,
-        height: HEAD_LEN,
-    });
-    let dot = meshes.add(Sphere::new(DOT_R).mesh().uv(12, 8));
-    let ghost_shaft = meshes.add(Cylinder::new(GHOST_SHAFT_R, 1.0));
-    let ghost_head = meshes.add(Cone {
-        radius: GHOST_HEAD_R,
-        height: HEAD_LEN,
-    });
-
-    let shell_mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.10, 0.20, 0.45, 0.22),
-        alpha_mode: AlphaMode::Blend,
-        unlit: true,
-        cull_mode: None,
-        ..default()
-    });
-    let line_mat = materials.add(StandardMaterial {
-        base_color: TEXT_DIM,
-        unlit: true,
-        ..default()
-    });
-    let white_mat = materials.add(StandardMaterial {
-        base_color: TEXT,
-        unlit: true,
-        ..default()
-    });
-    let grey_mat = materials.add(StandardMaterial {
-        base_color: WIRE,
-        unlit: true,
-        ..default()
-    });
-    let arrow_mat = materials.add(StandardMaterial {
-        base_color: GOLD,
-        emissive: LinearRgba::new(1.0, 0.8, 0.3, 1.0),
-        ..default()
-    });
-    let ghost_mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.02, 0.84, 0.63, 0.5),
-        alpha_mode: AlphaMode::Blend,
-        unlit: true,
-        ..default()
-    });
 
     let at = Transform::IDENTITY;
-    for q in 0..n {
-        let c = sphere_centre(q, n);
-        commands.spawn(scene_part(shell.clone(), shell_mat.clone(), at, c));
-        commands.spawn(scene_part(ring.clone(), line_mat.clone(), at, c));
-        let meridian_a = Transform::from_rotation(Quat::from_rotation_x(FRAC_PI_2));
-        let meridian_b = Transform::from_rotation(Quat::from_rotation_z(FRAC_PI_2));
-        commands.spawn(scene_part(ring.clone(), line_mat.clone(), meridian_a, c));
-        commands.spawn(scene_part(ring.clone(), line_mat.clone(), meridian_b, c));
-        // Axis lines: Y is the pole axis, X and Z are the other two Bloch axes.
-        commands.spawn(scene_part(axis.clone(), line_mat.clone(), at, c));
-        let x_axis = Transform::from_rotation(Quat::from_rotation_z(FRAC_PI_2));
-        let z_axis = Transform::from_rotation(Quat::from_rotation_x(FRAC_PI_2));
-        commands.spawn(scene_part(axis.clone(), line_mat.clone(), x_axis, c));
-        commands.spawn(scene_part(axis.clone(), line_mat.clone(), z_axis, c));
-        // Poles: |0> north (white), |1> south (grey).
-        let north = Transform::from_xyz(0.0, SPHERE_R, 0.0);
-        let south = Transform::from_xyz(0.0, -SPHERE_R, 0.0);
-        commands.spawn(scene_part(pole.clone(), white_mat.clone(), north, c));
-        commands.spawn(scene_part(pole.clone(), grey_mat.clone(), south, c));
+    let meridian_a = Transform::from_rotation(Quat::from_rotation_x(PI / 2.0));
+    let meridian_b = Transform::from_rotation(Quat::from_rotation_z(PI / 2.0));
+    // Axis lines: Y is the pole axis, X and Z are the other two Bloch axes.
+    let x_axis = Transform::from_rotation(Quat::from_rotation_z(PI / 2.0));
+    let z_axis = Transform::from_rotation(Quat::from_rotation_x(PI / 2.0));
+    let north = Transform::from_xyz(0.0, 1.0, 0.0);
+    let south = Transform::from_xyz(0.0, -1.0, 0.0);
 
-        let arrow = |part: ArrowPart, mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>| {
+    for q in 0..n {
+        let c = layout.centre_world(q, camera.rotation);
+        commands.spawn(scene_part(&assets.shell, at, c));
+        commands.spawn(scene_part(&assets.equator, at, c));
+        commands.spawn(scene_part(&assets.meridian, meridian_a, c));
+        commands.spawn(scene_part(&assets.meridian, meridian_b, c));
+        commands.spawn(scene_part(&assets.axis, at, c));
+        commands.spawn(scene_part(&assets.axis, x_axis, c));
+        commands.spawn(scene_part(&assets.axis, z_axis, c));
+        commands.spawn(scene_part(&assets.north, north, c));
+        commands.spawn(scene_part(&assets.south, south, c));
+
+        let arrow = |part: ArrowPart, piece: &Part| {
             (
-                scene_part(mesh.clone(), mat.clone(), at, c),
+                scene_part(piece, at, c),
                 BlochArrow {
                     qubit: q,
                     part,
@@ -734,11 +1006,11 @@ fn spawn_scene(
                 },
             )
         };
-        commands.spawn(arrow(ArrowPart::Shaft, &shaft, &arrow_mat));
-        commands.spawn(arrow(ArrowPart::Head, &head, &arrow_mat));
-        commands.spawn(arrow(ArrowPart::Dot, &dot, &arrow_mat));
-        commands.spawn(arrow(ArrowPart::GhostShaft, &ghost_shaft, &ghost_mat));
-        commands.spawn(arrow(ArrowPart::GhostHead, &ghost_head, &ghost_mat));
+        commands.spawn(arrow(ArrowPart::Shaft, &assets.shaft));
+        commands.spawn(arrow(ArrowPart::Head, &assets.head));
+        commands.spawn(arrow(ArrowPart::Dot, &assets.dot));
+        commands.spawn(arrow(ArrowPart::GhostShaft, &assets.ghost_shaft));
+        commands.spawn(arrow(ArrowPart::GhostHead, &assets.ghost_head));
     }
 }
 
@@ -746,41 +1018,29 @@ fn spawn_scene(
 // UI builders
 // ---------------------------------------------------------------------------------------------
 
-/// The `q0` label placed over the sphere at normalised texture position `uv`, hung just below it.
-fn qubit_label(q: usize, uv: Vec2, dy: f32, font: &Handle<Font>) -> impl Bundle + use<> {
-    (
-        Node {
-            position_type: PositionType::Absolute,
-            left: percent(uv.x * 100.0),
-            top: percent(uv.y * 100.0),
-            width: px(32),
-            margin: UiRect {
-                left: px(-16),
-                top: px(dy),
-                ..default()
-            },
-            justify_content: JustifyContent::Center,
-            ..default()
-        },
-        children![text(format!("q{q}"), font, 12.0, TEXT)],
-    )
+/// Replaces the alpha of a colour.
+fn fade(c: Color, alpha: f32) -> Color {
+    let c = c.to_srgba();
+    Color::srgba(c.red, c.green, c.blue, alpha)
 }
 
-/// One line of per-qubit statistics; `entangled` is shown in magenta beside it.
+/// One line of per-qubit statistics. The tag is magenta when the qubit is entangled.
 fn qubit_line(q: usize, p_one: f64, purity: f64, mono: &Handle<Font>) -> impl Bundle + use<> {
-    let tag = if is_entangled(purity) {
-        "entangled"
+    let (tag_color, tag_text) = if is_entangled(purity) {
+        (MAGENTA, qubit_tag(purity))
     } else {
-        ""
+        (TEXT_DIM, qubit_tag(purity))
     };
+    // Pad the summary to a fixed width so that the tags line up in a column.
+    let summary = format!("{:<18}", qubit_summary(q, p_one));
     (
         Node {
-            column_gap: px(8),
+            column_gap: px(0),
             ..default()
         },
         children![
-            text(qubit_summary(q, p_one, purity), mono, 12.0, TEXT),
-            text(tag, mono, 12.0, MAGENTA),
+            (text(summary, mono, 12.0, TEXT), TextLayout::no_wrap()),
+            (text(tag_text, mono, 12.0, tag_color), TextLayout::no_wrap()),
         ],
     )
 }
@@ -827,7 +1087,7 @@ fn bar_column(spec: BarSpec, mono: Handle<Font>) -> impl Bundle + use<> {
             color: spec.outline,
         },
         children![
-            text(count, &mono, size, GOLD),
+            (text(count, &mono, size, GOLD), TextLayout::no_wrap()),
             (
                 Node {
                     width: percent(100),
@@ -860,40 +1120,14 @@ fn bar_column(spec: BarSpec, mono: Handle<Font>) -> impl Bundle + use<> {
                     ),
                 ],
             ),
-            text(ket_label(spec.index, spec.n), &mono, size, TEXT),
-            text(format!("{:.0}%", spec.prob * 100.0), &mono, size, TEXT_DIM),
-        ],
-    )
-}
-
-/// One of the four legend groups: two swatches, the second one sits at the group label's phase.
-fn phase_group(k: usize, mono: &Handle<Font>) -> impl Bundle + use<> {
-    let swatch = |i: usize| {
-        (
-            Node {
-                width: px(12),
-                height: px(12),
-                ..default()
-            },
-            BackgroundColor(phase_color(i as f64 * TAU as f64 / 8.0)),
-        )
-    };
-    (
-        Node {
-            flex_grow: 1.0,
-            flex_direction: FlexDirection::Column,
-            row_gap: px(2),
-            ..default()
-        },
-        children![
             (
-                Node {
-                    column_gap: px(2),
-                    ..default()
-                },
-                children![swatch(2 * k), swatch(2 * k + 1)],
+                text(ket_label(spec.index, spec.n), &mono, size, TEXT),
+                TextLayout::no_wrap()
             ),
-            text(PHASE_LABELS[k], mono, 10.0, TEXT_DIM),
+            (
+                text(percent_label(spec.prob, spec.n), &mono, size, TEXT_DIM),
+                TextLayout::no_wrap()
+            ),
         ],
     )
 }
@@ -927,7 +1161,7 @@ fn build_dynamic(
             p.spawn(text("MEASUREMENT PROBABILITIES", &fonts.bold, 13.0, ACCENT));
             p.spawn(Node {
                 width: percent(100),
-                column_gap: px(3),
+                column_gap: px(bar_gap(n)),
                 ..default()
             })
             .with_children(|row| {
@@ -941,7 +1175,7 @@ fn build_dynamic(
                         index: i,
                         n,
                         prob: probs[i],
-                        arg: amps[i].arg(),
+                        arg: relative_arg(&amps, i),
                         target: target_probs.as_ref().map(|t| t[i]),
                         height: state.bar_now.get(i).copied().unwrap_or(0.0),
                         count: shots.and_then(|s| s.get(i).copied()),
@@ -951,17 +1185,71 @@ fn build_dynamic(
                 }
             });
 
+            // Phase legend: one continuous strip of squares, labels under squares 1, 3, 5 and 7.
             p.spawn(Node {
-                width: percent(100),
                 flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(10),
                 ..default()
             })
             .with_children(|row| {
-                for k in 0..PHASE_LABELS.len() {
-                    row.spawn(phase_group(k, &fonts.mono));
-                }
+                row.spawn(Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(2),
+                    ..default()
+                })
+                .with_children(|strip| {
+                    strip
+                        .spawn(Node {
+                            flex_direction: FlexDirection::Row,
+                            ..default()
+                        })
+                        .with_children(|squares| {
+                            for k in 0..PHASE_SQUARES {
+                                let arg = k as f64 * std::f64::consts::FRAC_PI_4;
+                                squares.spawn((
+                                    Node {
+                                        width: px(12),
+                                        height: px(12),
+                                        flex_shrink: 0.0,
+                                        ..default()
+                                    },
+                                    BackgroundColor(phase_color(arg)),
+                                ));
+                            }
+                        });
+                    strip
+                        .spawn(Node {
+                            flex_direction: FlexDirection::Row,
+                            ..default()
+                        })
+                        .with_children(|labels| {
+                            for k in 0..PHASE_SQUARES {
+                                let label =
+                                    PHASE_LABELS.iter().find(|(i, _)| *i == k).map(|(_, s)| *s);
+                                labels
+                                    .spawn(Node {
+                                        width: px(12),
+                                        flex_shrink: 0.0,
+                                        justify_content: JustifyContent::Center,
+                                        ..default()
+                                    })
+                                    .with_children(|cell| {
+                                        if let Some(s) = label {
+                                            cell.spawn((
+                                                text(s, &fonts.mono, 10.0, TEXT_DIM),
+                                                TextLayout::no_wrap(),
+                                            ));
+                                        }
+                                    });
+                            }
+                        });
+                });
+                row.spawn(text("bar colour = phase", &fonts.regular, 11.0, TEXT_DIM));
             });
-            p.spawn(text("bar colour = phase", &fonts.regular, 11.0, TEXT_DIM));
+
+            p.spawn(text("STATE", &fonts.bold, 13.0, ACCENT));
+            p.spawn(text(format_state(&cur), &fonts.mono, 12.0, TEXT));
 
             if let Some(counts) = shots {
                 let total: usize = counts.iter().sum();
@@ -985,9 +1273,19 @@ fn build_dynamic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quantum::Gate;
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4
+    }
+
+    /// The state reached from |0> by the given gates, applied in order: `(gate, target, controls)`.
+    fn state_of(n: usize, steps: &[(Gate, usize, &[usize])]) -> StateVector {
+        let mut s = StateVector::zero(n);
+        for &(gate, target, controls) in steps {
+            s.apply_gate(gate, target, controls);
+        }
+        s
     }
 
     #[test]
@@ -999,21 +1297,67 @@ mod tests {
     }
 
     #[test]
-    fn grid_shapes_and_centres_are_symmetric() {
+    fn grid_shapes() {
         assert_eq!(grid_shape(1), (1, 1));
         assert_eq!(grid_shape(2), (2, 1));
         assert_eq!(grid_shape(3), (3, 1));
         assert_eq!(grid_shape(4), (2, 2));
-        assert_eq!(sphere_centre(0, 1), Vec3::ZERO);
-        // Two spheres sit symmetrically left and right, qubit 0 on the left.
-        assert!(close(sphere_centre(0, 2).x, -SPACING / 2.0));
-        assert!(close(sphere_centre(1, 2).x, SPACING / 2.0));
-        // Four spheres: qubit 0 top-left, qubit 3 bottom-right.
-        assert!(close(sphere_centre(0, 4).y, SPACING / 2.0));
-        assert!(close(sphere_centre(3, 4).y, -SPACING / 2.0));
-        assert!(close(sphere_centre(3, 4).x, SPACING / 2.0));
-        let total: f32 = (0..4).map(|q| sphere_centre(q, 4).x).sum();
-        assert!(close(total, 0.0));
+    }
+
+    #[test]
+    fn layout_spheres_sit_in_their_cells_and_fit_the_column() {
+        for n in 1..=4 {
+            let layout = BlochLayout::for_qubits(n);
+            let size = layout.size();
+            assert!(size.x <= COLUMN_INNER_W + 1e-3);
+            for i in 0..n {
+                let c = layout.centre_px(i);
+                let r = layout.sphere_px / 2.0;
+                // The sphere is inside the block, above the label strip, and inside its own cell.
+                assert!(c.x - r >= 0.0 && c.x + r <= size.x, "n={n} i={i}");
+                assert!(c.y - r >= 0.0, "n={n} i={i}");
+                assert!(c.y + r <= size.y - LABEL_ROOM + 1e-3, "n={n} i={i}");
+                let cell_x = (i % layout.cols) as f32 * layout.cell_w();
+                assert!(c.x > cell_x && c.x < cell_x + layout.cell_w());
+            }
+        }
+    }
+
+    #[test]
+    fn four_qubit_layout_is_a_two_by_two_grid() {
+        let layout = BlochLayout::for_qubits(4);
+        assert_eq!((layout.cols, layout.rows), (2, 2));
+        let centres: Vec<Vec2> = (0..4).map(|i| layout.centre_px(i)).collect();
+        // Qubit 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right, all distinct.
+        assert!(centres[0].x < centres[1].x && centres[0].y == centres[1].y);
+        assert!(centres[0].x == centres[2].x && centres[0].y < centres[2].y);
+        assert!(centres[3].x > centres[2].x && centres[3].y > centres[1].y);
+        // Its texture is exactly twice the displayed size, so the aspect ratios match.
+        let (tw, th) = layout.texture_size();
+        let size = layout.size();
+        assert_eq!(tw as f32, 2.0 * size.x);
+        assert_eq!(th as f32, 2.0 * size.y);
+    }
+
+    #[test]
+    fn spheres_project_to_their_layout_positions() {
+        for n in 1..=4 {
+            let layout = BlochLayout::for_qubits(n);
+            let camera = camera_transform();
+            let view = camera.rotation;
+            let size = layout.size();
+            for i in 0..n {
+                let w = layout.centre_world(i, view);
+                // In camera space the sphere centre lies on the view plane, at the layout position.
+                let local = view.inverse() * w;
+                assert!(local.z.abs() < 1e-4);
+                let px = Vec2::new(
+                    local.x * layout.px_per_unit() + size.x / 2.0,
+                    size.y / 2.0 - local.y * layout.px_per_unit(),
+                );
+                assert!((px - layout.centre_px(i)).length() < 1e-2, "n={n} i={i}");
+            }
+        }
     }
 
     #[test]
@@ -1022,13 +1366,60 @@ mod tests {
             let pose = arrow_pose(v);
             assert!(!pose.short);
             let dir = v.normalize();
-            let tip = pose.head.translation + dir * HEAD_LEN / 2.0;
+            let head_half = pose.head.scale.y * HEAD_LEN / 2.0;
+            let tip = pose.head.translation + dir * head_half;
             assert!((tip - v).length() < 1e-4, "tip {tip:?} vs {v:?}");
             // The shaft ends where the head begins.
             let shaft_end = pose.shaft.translation + dir * pose.shaft.scale.y / 2.0;
-            let head_base = pose.head.translation - dir * HEAD_LEN / 2.0;
+            let head_base = pose.head.translation - dir * head_half;
             assert!((shaft_end - head_base).length() < 1e-4);
         }
+    }
+
+    #[test]
+    fn short_arrows_keep_a_positive_shaft_and_tip_on_the_vector() {
+        for len in [0.05_f32, 0.1, 0.2, 0.5, 1.0] {
+            let v = Vec3::new(0.6, 0.0, 0.8) * len;
+            let pose = arrow_pose(v);
+            assert!(!pose.short, "len {len}");
+            let dir = v.normalize();
+            let head_half = pose.head.scale.y * HEAD_LEN / 2.0;
+            let tip = pose.head.translation + dir * head_half;
+            assert!((tip - v).length() < 1e-5, "len {len}: tip {tip:?} vs {v:?}");
+            let scales = [
+                pose.shaft.scale.x,
+                pose.shaft.scale.y,
+                pose.shaft.scale.z,
+                pose.head.scale.x,
+                pose.head.scale.y,
+                pose.head.scale.z,
+            ];
+            for s in scales {
+                assert!(s.is_finite() && s > 0.0, "len {len}: scales {scales:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn relative_phase_ignores_global_phase() {
+        // Y|0> = i|1> and X|0> = |1> differ only by a global factor i.
+        let x = [Complex::ZERO, Complex::ONE];
+        let y = [Complex::ZERO, Complex::I];
+        assert!(close(relative_arg(&x, 1) as f32, 0.0));
+        assert!(close(relative_arg(&y, 1) as f32, 0.0));
+        assert!(close(
+            phase_hue(relative_arg(&x, 1)),
+            phase_hue(relative_arg(&y, 1))
+        ));
+    }
+
+    #[test]
+    fn relative_phase_of_minus_state_is_pi_on_one() {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        // |-> = (|0> - |1>) / sqrt(2).
+        let minus = [Complex::new(h, 0.0), Complex::new(-h, 0.0)];
+        assert!(close(relative_arg(&minus, 0) as f32, 0.0));
+        assert!(close(relative_arg(&minus, 1).abs() as f32, PI));
     }
 
     #[test]
@@ -1079,8 +1470,11 @@ mod tests {
     }
 
     #[test]
-    fn qubit_summary_and_entanglement_flag() {
-        assert_eq!(qubit_summary(0, 0.5, 1.0), "q0  P(1) = 50%   purity 1.00");
+    fn qubit_line_text_and_tag() {
+        assert_eq!(qubit_summary(0, 0.5), "q0   P(1) = 50%");
+        assert_eq!(qubit_summary(1, 1.0), "q1   P(1) = 100%");
+        assert_eq!(qubit_tag(1.0), "pure");
+        assert_eq!(qubit_tag(0.5), "entangled");
         assert!(is_entangled(0.5));
         assert!(!is_entangled(0.99));
         assert!(!is_entangled(1.0));
@@ -1094,28 +1488,67 @@ mod tests {
     }
 
     #[test]
-    fn camera_looks_at_origin_and_projects_centre_to_middle() {
-        for n in 1..=4 {
-            let (tw, th) = texture_size(n);
-            let aspect = tw as f32 / th as f32;
-            let camera = camera_transform(n, aspect);
-            let forward = camera.forward();
-            assert!(forward.dot(-camera.translation.normalize()) > 0.999);
-            let mid = project_uv(Vec3::ZERO, &camera, aspect);
-            assert!((mid - Vec2::splat(0.5)).length() < 1e-4);
-            for q in 0..n {
-                let uv = project_uv(sphere_centre(q, n), &camera, aspect);
-                assert!((0.0..=1.0).contains(&uv.x) && (0.0..=1.0).contains(&uv.y));
-            }
-        }
+    fn basis_state_is_printed_with_coefficient_one() {
+        assert_eq!(format_state(&StateVector::zero(1)), "1.00|0⟩");
+        assert_eq!(format_state(&StateVector::zero(2)), "1.00|00⟩");
     }
 
     #[test]
-    fn label_sizes_fit_the_columns() {
+    fn plus_and_minus_states() {
+        let plus = state_of(1, &[(Gate::H, 0, &[])]);
+        assert_eq!(format_state(&plus), "0.71|0⟩ + 0.71|1⟩");
+        let minus = state_of(1, &[(Gate::H, 0, &[]), (Gate::Z, 0, &[])]);
+        assert_eq!(format_state(&minus), "0.71|0⟩ − 0.71|1⟩");
+    }
+
+    #[test]
+    fn plus_i_state_has_an_imaginary_coefficient() {
+        let plus_i = state_of(1, &[(Gate::H, 0, &[]), (Gate::S, 0, &[])]);
+        assert_eq!(format_state(&plus_i), "0.71|0⟩ + 0.71i|1⟩");
+    }
+
+    #[test]
+    fn bell_state() {
+        let bell = state_of(2, &[(Gate::H, 0, &[]), (Gate::X, 1, &[0])]);
+        assert_eq!(format_state(&bell), "0.71|00⟩ + 0.71|11⟩");
+    }
+
+    #[test]
+    fn global_phase_is_removed() {
+        // Y|0> = i|1>: the global factor i is removed, leaving 1.00|1>.
+        let y = state_of(1, &[(Gate::Y, 0, &[])]);
+        assert_eq!(format_state(&y), "1.00|1⟩");
+    }
+
+    #[test]
+    fn complex_coefficients_and_signs() {
+        assert_eq!(
+            format_term(Complex::new(0.5, 0.5), 1, 1, true),
+            "(0.50+0.50i)|1⟩"
+        );
+        assert_eq!(
+            format_term(Complex::new(0.5, -0.5), 1, 1, false),
+            " + (0.50−0.50i)|1⟩"
+        );
+        assert_eq!(
+            format_term(Complex::new(-0.5, 0.0), 0, 1, false),
+            " − 0.50|0⟩"
+        );
+        assert_eq!(
+            format_term(Complex::new(0.0, -0.71), 1, 1, false),
+            " − 0.71i|1⟩"
+        );
+    }
+
+    #[test]
+    fn ket_and_percent_labels_by_register_size() {
+        assert_eq!(ket_label(1, 2), "|01⟩");
+        assert_eq!(ket_label(5, 3), "101");
+        assert_eq!(ket_label(5, 4), "0101");
+        assert_eq!(percent_label(0.5, 2), "50%");
+        assert_eq!(percent_label(0.5, 4), "50");
         assert!(label_size(1) > label_size(2));
         assert!(label_size(2) > label_size(3));
         assert!(label_size(3) > label_size(4));
-        assert_eq!(ket_label(1, 2), "|01⟩");
-        assert_eq!(ket_label(5, 4), "0101");
     }
 }

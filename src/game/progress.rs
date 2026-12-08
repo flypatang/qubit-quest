@@ -98,6 +98,16 @@ fn read_completed(path: &Path) -> Option<HashSet<String>> {
     }
 }
 
+/// Writes `text` to a temporary file beside `path`, then renames it over `path`. A crash part-way
+/// leaves the previous save intact instead of a truncated file.
+fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
 fn save(progress: &Progress) {
     let Some(path) = progress.path() else {
         return;
@@ -112,7 +122,7 @@ fn save(progress: &Progress) {
     let result = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(path, text));
+        .and_then(|()| write_atomically(path, &text));
     if let Err(e) = result {
         warn!("could not save progress to {}: {e}", path.display());
     }

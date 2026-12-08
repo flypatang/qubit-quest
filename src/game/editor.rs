@@ -7,6 +7,8 @@
 //! Change detection: systems that mutate the session go through [`with_session`] or
 //! `bypass_change_detection`, and only mark the session changed when something really changed.
 
+use super::audio::NoClickSound;
+use super::play::{BODY_GAP, BODY_PAD, EDITOR_PAD, LESSON_W, VIZ_W, WINDOW_W};
 use super::theme::{
     ACCENT, BG, GOLD, PANEL, RED, TEXT, TEXT_DIM, WIRE, button, cell_color, cell_label, cell_name,
     text,
@@ -21,10 +23,32 @@ use bevy::{
 };
 use rand::Rng;
 
-/// Side length of one circuit slot, in logical pixels.
-pub const SLOT_SIZE: f32 = 64.0;
-/// Horizontal gap between neighbouring slots on a wire.
-pub const SLOT_GAP: f32 = 10.0;
+/// Smallest and largest side length of a circuit slot, in logical pixels.
+pub const SLOT_MIN: f32 = 40.0;
+pub const SLOT_MAX: f32 = 64.0;
+/// Gap between neighbouring slots, as a fraction of the slot size (10 px at 64 px).
+const GAP_RATIO: f32 = 10.0 / 64.0;
+/// Size of a cell's symbol, as a fraction of the slot size (28 px at 64 px).
+const FONT_RATIO: f32 = 28.0 / 64.0;
+/// Side length of a palette tile, which does not change with the board.
+const PALETTE_SLOT: f32 = 64.0;
+/// Width of the divider between prep and editable columns, including its margins.
+const DIVIDER_W: f32 = 10.0;
+/// Padding of the board panel, and the wire label's width and gap, in logical pixels.
+const BOARD_PAD: f32 = 16.0;
+const LABEL_W: f32 = 84.0;
+const LABEL_GAP: f32 = 10.0;
+/// The width available to one wire row at the 1280 px design width: the centre column's inner width
+/// less the board padding, the wire label and its gap.
+pub const BOARD_WIRE_W: f32 = WINDOW_W
+    - 2.0 * BODY_PAD
+    - 2.0 * BODY_GAP
+    - LESSON_W
+    - VIZ_W
+    - 2.0 * EDITOR_PAD
+    - 2.0 * BOARD_PAD
+    - LABEL_W
+    - LABEL_GAP;
 /// Number of shots taken by "Measure ×100".
 pub const SHOTS: usize = 100;
 
@@ -70,6 +94,11 @@ impl Plugin for EditorPlugin {
 /// Marks an edit: shows the whole circuit and forgets earlier measurements.
 fn after_edit(session: &mut Session) {
     session.cursor = session.circuit.n_columns();
+    forget_measurements(session);
+}
+
+/// Drops the measurement readouts, which describe a state that is no longer on screen.
+fn forget_measurements(session: &mut Session) {
     session.shots = None;
     session.last_measurement = None;
 }
@@ -150,6 +179,8 @@ pub fn set_cursor(session: &mut Session, cursor: usize) -> bool {
         return false;
     }
     session.cursor = target;
+    // Measurements were taken of the state at the old cursor position.
+    forget_measurements(session);
     true
 }
 
@@ -174,17 +205,68 @@ pub fn clear_circuit(session: &mut Session) -> bool {
     true
 }
 
-/// Samples one measurement of the final state into `session.last_measurement`.
+/// Samples one measurement of the state shown at the cursor into `session.last_measurement`.
 /// The circuit itself is not changed.
 pub fn measure_once(session: &mut Session, rng: &mut impl Rng) {
-    let counts = session.final_state().sample(1, rng);
+    let counts = session.current_state().sample(1, rng);
     session.last_measurement = counts.iter().position(|&count| count > 0);
 }
 
-/// Takes [`SHOTS`] measurements of the final state into `session.shots`.
+/// Takes [`SHOTS`] measurements of the state shown at the cursor into `session.shots`.
 /// The circuit itself is not changed.
 pub fn measure_many(session: &mut Session, rng: &mut impl Rng) {
-    session.shots = Some(session.final_state().sample(SHOTS, rng));
+    session.shots = Some(session.current_state().sample(SHOTS, rng));
+}
+
+/// Sizes of the board, derived from the slot size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoardScale {
+    /// Side length of one slot.
+    pub slot: f32,
+    /// Gap between neighbouring slots.
+    pub gap: f32,
+}
+
+impl BoardScale {
+    /// The scale for a board with `prep` fixed columns and `editable` player columns.
+    pub fn for_columns(prep: usize, editable: usize) -> Self {
+        let slot = fit_slot_size(BOARD_WIRE_W, prep, editable);
+        BoardScale {
+            slot,
+            gap: slot * GAP_RATIO,
+        }
+    }
+
+    /// Font size of a cell's symbol.
+    pub fn font(self) -> f32 {
+        self.slot * FONT_RATIO
+    }
+}
+
+/// The largest slot size, within [`SLOT_MIN`]..=[`SLOT_MAX`], at which one wire of `prep + editable`
+/// columns fits in `available_w` logical pixels.
+pub fn fit_slot_size(available_w: f32, prep: usize, editable: usize) -> f32 {
+    let cells = prep + editable;
+    if cells == 0 {
+        return SLOT_MAX;
+    }
+    let dividers = usize::from(prep > 0);
+    let items = cells + dividers;
+    // Every slot is one slot wide; every gap between items is GAP_RATIO slots wide.
+    let per_slot = cells as f32 + (items - 1) as f32 * GAP_RATIO;
+    let fixed = dividers as f32 * DIVIDER_W;
+    ((available_w - fixed) / per_slot).clamp(SLOT_MIN, SLOT_MAX)
+}
+
+/// The width of one wire row at `scale` with `prep` fixed and `editable` player columns.
+pub fn wire_row_width(scale: BoardScale, prep: usize, editable: usize) -> f32 {
+    let cells = prep + editable;
+    if cells == 0 {
+        return 0.0;
+    }
+    let dividers = usize::from(prep > 0);
+    let items = cells + dividers;
+    cells as f32 * scale.slot + dividers as f32 * DIVIDER_W + (items - 1) as f32 * scale.gap
 }
 
 /// The palette piece a key selects, if the key names a piece and the palette contains it.
@@ -281,7 +363,6 @@ fn spawn_editor(mut commands: Commands, roots: Query<Entity, Added<EditorRoot>>)
             ChildOf(root),
             Node {
                 width: percent(100),
-                height: percent(100),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(12),
                 ..default()
@@ -320,12 +401,13 @@ fn spawn_board(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts) {
     let n_columns = circuit.n_columns();
     let prep = &session.level.prep;
     let reasons = invalid_columns(circuit);
+    let scale = BoardScale::for_columns(prep.len(), n_columns);
 
     p.spawn((
         Node {
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Center,
-            padding: UiRect::all(px(16)),
+            padding: UiRect::all(px(BOARD_PAD)),
             border_radius: BorderRadius::all(px(12)),
             ..default()
         },
@@ -337,13 +419,13 @@ fn spawn_board(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts) {
                 .spawn(Node {
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
-                    column_gap: px(10),
+                    column_gap: px(LABEL_GAP),
                     ..default()
                 })
                 .with_children(|row| {
                     row.spawn((
                         Node {
-                            width: px(84),
+                            width: px(LABEL_W),
                             flex_shrink: 0.0,
                             ..default()
                         },
@@ -352,20 +434,20 @@ fn spawn_board(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts) {
                     row.spawn(Node {
                         flex_direction: FlexDirection::Row,
                         align_items: AlignItems::Center,
-                        column_gap: px(SLOT_GAP),
+                        column_gap: px(scale.gap),
                         ..default()
                     })
                     .with_children(|wire| {
-                        wire.spawn(wire_line());
+                        wire.spawn(wire_line(scale));
                         for prep_column in prep {
                             let cell = prep_column.get(qubit).copied().unwrap_or(Cell::Empty);
-                            wire.spawn(prep_tile(cell, fonts));
+                            wire.spawn(prep_tile(cell, scale, fonts));
                         }
                         if !prep.is_empty() {
-                            wire.spawn(prep_divider());
+                            wire.spawn(prep_divider(scale));
                         }
                         for col in 0..n_columns {
-                            wire.spawn(slot_bundle(session, col, qubit, fonts));
+                            wire.spawn(slot_bundle(session, col, qubit, scale, fonts));
                         }
                     });
                 });
@@ -387,14 +469,14 @@ fn spawn_board(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts) {
 }
 
 /// The horizontal wire behind a row of slots. Spawned first so it draws underneath the tiles.
-fn wire_line() -> impl Bundle {
+fn wire_line(scale: BoardScale) -> impl Bundle {
     (
         Pickable::IGNORE,
         Node {
             position_type: PositionType::Absolute,
             left: px(0),
             right: px(0),
-            top: px(SLOT_SIZE / 2.0 - 1.0),
+            top: px(scale.slot / 2.0 - 1.0),
             height: px(2),
             ..default()
         },
@@ -403,7 +485,7 @@ fn wire_line() -> impl Bundle {
 }
 
 /// A greyed, non-interactive tile for one cell of the level's fixed `prep` columns.
-fn prep_tile(cell: Cell, fonts: &Fonts) -> impl Bundle + use<> {
+fn prep_tile(cell: Cell, scale: BoardScale, fonts: &Fonts) -> impl Bundle + use<> {
     let fill = if cell == Cell::Empty {
         PANEL
     } else {
@@ -412,8 +494,8 @@ fn prep_tile(cell: Cell, fonts: &Fonts) -> impl Bundle + use<> {
     (
         Pickable::IGNORE,
         Node {
-            width: px(SLOT_SIZE),
-            height: px(SLOT_SIZE),
+            width: px(scale.slot),
+            height: px(scale.slot),
             flex_shrink: 0.0,
             border: UiRect::all(px(2)),
             border_radius: BorderRadius::all(px(10)),
@@ -425,18 +507,18 @@ fn prep_tile(cell: Cell, fonts: &Fonts) -> impl Bundle + use<> {
         BorderColor::all(WIRE.with_alpha(0.4)),
         children![(
             Pickable::IGNORE,
-            text(cell_label(cell), &fonts.bold, 28.0, TEXT_DIM)
+            text(cell_label(cell), &fonts.bold, scale.font(), TEXT_DIM)
         )],
     )
 }
 
 /// The thin divider between the prep tiles and the editable columns.
-fn prep_divider() -> impl Bundle {
+fn prep_divider(scale: BoardScale) -> impl Bundle {
     (
         Pickable::IGNORE,
         Node {
             width: px(2),
-            height: px(SLOT_SIZE),
+            height: px(scale.slot),
             flex_shrink: 0.0,
             margin: UiRect::horizontal(px(4)),
             ..default()
@@ -447,7 +529,13 @@ fn prep_divider() -> impl Bundle {
 
 /// One editable slot. Its colours and outline follow the circuit; its hover preview is updated
 /// by [`update_previews`] so that hovering never rebuilds the board.
-fn slot_bundle(session: &Session, col: usize, qubit: usize, fonts: &Fonts) -> impl Bundle + use<> {
+fn slot_bundle(
+    session: &Session,
+    col: usize,
+    qubit: usize,
+    scale: BoardScale,
+    fonts: &Fonts,
+) -> impl Bundle + use<> {
     let cell = session.circuit.get(col, qubit);
     let alpha = if col >= session.cursor { 0.35 } else { 1.0 };
     let (up, down) = match connector_span(&session.circuit, col) {
@@ -476,8 +564,8 @@ fn slot_bundle(session: &Session, col: usize, qubit: usize, fonts: &Fonts) -> im
         Slot { col, qubit },
         Hovered::default(),
         Node {
-            width: px(SLOT_SIZE),
-            height: px(SLOT_SIZE),
+            width: px(scale.slot),
+            height: px(scale.slot),
             flex_shrink: 0.0,
             border: UiRect::all(px(2)),
             border_radius: BorderRadius::all(px(10)),
@@ -494,9 +582,9 @@ fn slot_bundle(session: &Session, col: usize, qubit: usize, fonts: &Fonts) -> im
         },
         observe(on_slot_click),
         children![
-            connector_half(up, false),
-            connector_half(down, true),
-            cursor_marker(cursor_here),
+            connector_half(up, false, scale),
+            connector_half(down, true, scale),
+            cursor_marker(cursor_here, scale),
             (
                 PreviewNode,
                 Pickable::IGNORE,
@@ -513,11 +601,11 @@ fn slot_bundle(session: &Session, col: usize, qubit: usize, fonts: &Fonts) -> im
                 },
                 BackgroundColor(Color::NONE),
                 Visibility::Hidden,
-                text("", &fonts.bold, 28.0, BG),
+                text("", &fonts.bold, scale.font(), BG),
             ),
             (
                 Pickable::IGNORE,
-                text(cell_label(cell), &fonts.bold, 28.0, label_color),
+                text(cell_label(cell), &fonts.bold, scale.font(), label_color),
             ),
         ],
     )
@@ -525,12 +613,12 @@ fn slot_bundle(session: &Session, col: usize, qubit: usize, fonts: &Fonts) -> im
 
 /// Half of a column's connector inside one slot: the upper half (`lower == false`) runs from the
 /// top edge to the centre, the lower half from the centre to the bottom edge.
-fn connector_half(on: bool, lower: bool) -> impl Bundle {
+fn connector_half(on: bool, lower: bool, scale: BoardScale) -> impl Bundle {
     (
         Pickable::IGNORE,
         Node {
             position_type: PositionType::Absolute,
-            left: px(SLOT_SIZE / 2.0 - 1.0),
+            left: px(scale.slot / 2.0 - 1.0),
             top: if lower { percent(50) } else { px(0) },
             width: px(2),
             height: percent(50),
@@ -542,15 +630,15 @@ fn connector_half(on: bool, lower: bool) -> impl Bundle {
 }
 
 /// The thin accent bar in the gap just left of the cursor column.
-fn cursor_marker(on: bool) -> impl Bundle {
+fn cursor_marker(on: bool, scale: BoardScale) -> impl Bundle {
     (
         Pickable::IGNORE,
         Node {
             position_type: PositionType::Absolute,
-            left: px(-(SLOT_GAP / 2.0 + 1.5)),
+            left: px(-(scale.gap / 2.0 + 1.5)),
             top: px(0),
             width: px(3),
-            height: px(SLOT_SIZE),
+            height: px(scale.slot),
             display: if on { Display::Flex } else { Display::None },
             ..default()
         },
@@ -613,8 +701,8 @@ fn palette_tile(piece: Cell, selected: bool, fonts: &Fonts) -> impl Bundle + use
             (
                 Pickable::IGNORE,
                 Node {
-                    width: px(SLOT_SIZE),
-                    height: px(SLOT_SIZE),
+                    width: px(PALETTE_SLOT),
+                    height: px(PALETTE_SLOT),
                     border_radius: BorderRadius::all(px(10)),
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
@@ -665,6 +753,7 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
             .with_children(|row| {
                 row.spawn((
                     button("|◀", fonts),
+                    NoClickSound,
                     observe(
                         |_: On<Activate>,
                          mut session: ResMut<Session>,
@@ -677,6 +766,7 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
                 ));
                 row.spawn((
                     button("◀ Step", fonts),
+                    NoClickSound,
                     observe(
                         |_: On<Activate>,
                          mut session: ResMut<Session>,
@@ -689,6 +779,7 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
                 ));
                 row.spawn((
                     button("Step ▶", fonts),
+                    NoClickSound,
                     observe(
                         |_: On<Activate>,
                          mut session: ResMut<Session>,
@@ -701,6 +792,7 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
                 ));
                 row.spawn((
                     button("▶|", fonts),
+                    NoClickSound,
                     observe(
                         |_: On<Activate>,
                          mut session: ResMut<Session>,
@@ -713,6 +805,7 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
                 ));
                 row.spawn((
                     button("Clear", fonts),
+                    NoClickSound,
                     observe(
                         |_: On<Activate>,
                          mut session: ResMut<Session>,
@@ -725,6 +818,7 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
                 ));
                 row.spawn((
                     button("Measure", fonts),
+                    NoClickSound,
                     observe(
                         |_: On<Activate>,
                          mut session: ResMut<Session>,
@@ -740,6 +834,7 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
                 ));
                 row.spawn((
                     button("Measure ×100", fonts),
+                    NoClickSound,
                     observe(
                         |_: On<Activate>,
                          mut session: ResMut<Session>,
@@ -1114,5 +1209,71 @@ mod tests {
         assert_eq!(shortcut(Cell::Swap), "W");
         assert!(!description(Cell::Control).is_empty());
         assert!(!description(Cell::Swap).is_empty());
+    }
+
+    #[test]
+    fn board_slots_fit_the_centre_column_and_clamp() {
+        // Sandbox: 8 editable columns, no prep. Grover: 2 prep columns and 5 editable.
+        for (prep, editable) in [(0, 8), (2, 5), (0, 3), (1, 7), (0, 1)] {
+            let slot = fit_slot_size(BOARD_WIRE_W, prep, editable);
+            assert!(
+                (SLOT_MIN..=SLOT_MAX).contains(&slot),
+                "{prep}+{editable}: {slot}"
+            );
+            let scale = BoardScale::for_columns(prep, editable);
+            assert_eq!(scale.slot, slot);
+            if slot > SLOT_MIN && slot < SLOT_MAX {
+                let width = wire_row_width(scale, prep, editable);
+                assert!(
+                    width <= BOARD_WIRE_W + 1e-3,
+                    "{prep}+{editable}: row {width}"
+                );
+                assert!(
+                    width > BOARD_WIRE_W - 1.0,
+                    "{prep}+{editable}: row {width} is not filling"
+                );
+            }
+        }
+        // Few columns use the largest slot; the font and gap follow the slot.
+        assert_eq!(fit_slot_size(BOARD_WIRE_W, 0, 2), SLOT_MAX);
+        let big = BoardScale::for_columns(0, 2);
+        assert!((big.font() - 28.0).abs() < 1e-4 && (big.gap - 10.0).abs() < 1e-4);
+        // Many columns stop at the minimum rather than going below it.
+        assert_eq!(fit_slot_size(BOARD_WIRE_W, 0, 40), SLOT_MIN);
+    }
+
+    #[test]
+    fn cursor_change_clears_measurements() {
+        let mut s = session(vec![h()]);
+        s.cursor = 2;
+        s.shots = Some(vec![1, 2, 3, 4]);
+        s.last_measurement = Some(1);
+        assert!(set_cursor(&mut s, 1));
+        assert!(s.shots.is_none());
+        assert!(s.last_measurement.is_none());
+
+        s.shots = Some(vec![1, 2, 3, 4]);
+        s.last_measurement = Some(1);
+        assert!(step_cursor(&mut s, true));
+        assert!(s.shots.is_none() && s.last_measurement.is_none());
+
+        // A cursor move that changes nothing keeps the readouts.
+        s.shots = Some(vec![1, 2, 3, 4]);
+        let here = s.cursor;
+        assert!(!set_cursor(&mut s, here));
+        assert!(s.shots.is_some());
+    }
+
+    #[test]
+    fn measurements_sample_the_state_at_the_cursor() {
+        // H on wire 0 in column 0. At cursor 0 nothing has been applied, so every shot is |00>.
+        let mut s = session(vec![h()]);
+        s.circuit.set(0, 0, h());
+        s.cursor = 0;
+        let mut rng = rand::rng();
+        measure_many(&mut s, &mut rng);
+        assert_eq!(s.shots.as_ref().expect("shots")[0], SHOTS);
+        measure_once(&mut s, &mut rng);
+        assert_eq!(s.last_measurement, Some(0));
     }
 }

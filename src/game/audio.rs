@@ -3,14 +3,23 @@
 use super::Sfx;
 use bevy::{prelude::*, ui_widgets::Activate};
 
-/// Plays one-shot sounds for every [`Sfx`] message, and a click for every button press.
+/// Marks a button that plays its own sound when pressed, so the generic click is skipped for it.
+#[derive(Component)]
+pub struct NoClickSound;
+
+/// Plays one-shot sounds for every [`Sfx`] message, and a click for every button press that does
+/// not carry [`NoClickSound`].
 pub struct AudioPlugin;
 
 impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Update, play_sfx).add_observer(
-            |_: On<Activate>, mut sfx: MessageWriter<Sfx>| {
-                sfx.write(Sfx::Click);
+            |activate: On<Activate>,
+             quiet: Query<(), With<NoClickSound>>,
+             mut sfx: MessageWriter<Sfx>| {
+                if quiet.get(activate.entity).is_err() {
+                    sfx.write(Sfx::Click);
+                }
             },
         );
     }
