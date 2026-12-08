@@ -1,0 +1,17 @@
+[package]
+name = "qubit-quest"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy = "0.20.1"
+rand = "0.10.4"
+ron = "0.12.3"
+serde = { version = "1.0.229", features = ["derive"] }
+
+# Optimise dependencies even in dev builds so Bevy runs smoothly.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
