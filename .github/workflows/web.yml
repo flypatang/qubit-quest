@@ -69,7 +69,9 @@ jobs:
             --pattern 'binaryen-*-x86_64-linux.tar.gz' --dir "$RUNNER_TEMP/binaryen"
           tar -xzf "$RUNNER_TEMP"/binaryen/*.tar.gz -C "$RUNNER_TEMP/binaryen" --strip-components=1
           wasm="site/${BIN}_bg.wasm"
-          if "$RUNNER_TEMP/binaryen/bin/wasm-opt" -Os "$wasm" -o "$wasm.opt"; then
+          # The features Rust's wasm target uses by default; all are supported by current browsers.
+          features="--enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-multivalue --enable-reference-types"
+          if "$RUNNER_TEMP/binaryen/bin/wasm-opt" -Os $features "$wasm" -o "$wasm.opt"; then
             mv "$wasm.opt" "$wasm"
           else
             echo "::warning::wasm-opt failed; publishing the unoptimised file"
@@ -79,7 +81,7 @@ jobs:
 
       - name: Assemble the site
         run: |
-          cp web/index.html site/
+          cp -r web/. site/
           cp -r assets site/assets
           rm -rf site/assets/src-art
           cp LICENSE site/LICENSE.txt

@@ -10,8 +10,9 @@
   <meta name="apple-mobile-web-app-title" content="Qubit Quest">
   <meta name="description" content="Learn quantum computing by building circuits and watching the quantum state respond live.">
   <title>Qubit Quest</title>
-  <link rel="icon" type="image/png" href="assets/images/icon.png">
-  <link rel="apple-touch-icon" href="assets/images/icon.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
   <style>
     html, body {
       margin: 0;
@@ -119,6 +120,11 @@
     }
     for (const type of ["pointerdown", "touchend", "keydown"]) {
       window.addEventListener(type, resumeAudio, { capture: true });
+    }
+
+    // Offline support once installed. Not on localhost, where it gets in the way of development.
+    if ("serviceWorker" in navigator && !["localhost", "127.0.0.1"].includes(location.hostname)) {
+      navigator.serviceWorker.register("sw.js").catch(() => {});
     }
 
     // Keep the page from scrolling, zooming or showing a context menu under the game.
