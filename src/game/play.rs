@@ -896,7 +896,8 @@ fn update_status_bar(
         } else {
             "Solved!"
         };
-        (format!("✓ {headline}  {gates} pieces (par {par})"), GREEN)
+        let noun = if gates == 1 { "piece" } else { "pieces" };
+        (format!("✓ {headline}  {gates} {noun} (par {par})"), GREEN)
     } else {
         (format!("Goal: {}", session.level.goal), TEXT_DIM)
     };

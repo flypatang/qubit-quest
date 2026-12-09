@@ -43,6 +43,12 @@ A sandbox mode gives you three qubits and every gate with nothing to solve.
 
 A control dot (●) makes every gate in its column conditional on that qubit being 1. Two × marks in a column swap those wires.
 
+## Play in the browser
+
+**[flypatang.github.io/qubit-quest](https://flypatang.github.io/qubit-quest/)** — nothing to install. Works on laptops, tablets and phones (phones get their own compact layout, in either orientation). Progress is saved in the browser.
+
+To keep it on your home screen, use your browser's *Install app* or *Add to Home Screen*; once installed it also works offline.
+
 ## Download
 
 Ready-to-play builds for Windows, macOS and Linux are on the [releases page](https://github.com/flypatang/qubit-quest/releases/latest).
@@ -72,6 +78,8 @@ cargo test                        # simulator unit tests and headless game tests
 cargo clippy --all-targets
 cargo run --example screenshots   # render every screen off-screen to target/screenshots/
 ```
+
+The browser version is rebuilt and published to GitHub Pages by the Web workflow on every push to `main`. `cargo run --example screenshots -- --size 390x844 --scale-factor 2` renders the phone layout.
 
 To publish a release, bump `version` in `Cargo.toml` and push a matching tag (`git tag v0.2.0 && git push origin v0.2.0`). The Release workflow runs the tests, builds all three platforms and attaches the archives to a new GitHub release. Running the workflow manually builds the same archives without publishing.
 
