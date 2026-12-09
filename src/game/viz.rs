@@ -712,8 +712,10 @@ fn spawn_viz(
         let target = images.add(Image::new_target_texture(
             tw,
             th,
-            TextureFormat::Rgba8Unorm,
-            Some(TextureFormat::Rgba8UnormSrgb),
+            // One sRGB format and no extra view format: WebGL 2 cannot create
+            // textures that are viewed in a second format.
+            TextureFormat::Rgba8UnormSrgb,
+            None,
         ));
         let camera = camera_transform();
         spawn_scene(&mut commands, &assets, &target, &layout, &camera, n);
