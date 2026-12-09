@@ -7,7 +7,10 @@ use super::progress::Progress;
 use super::theme::{
     ACCENT, BG, GOLD, GREEN, PANEL, PANEL_LIGHT, TEXT, TEXT_DIM, button, primary_button, text,
 };
-use super::{EditorRoot, Fonts, Levels, Screen, Selected, Session, Sfx, VizRoot};
+use super::{
+    EditorRoot, Fonts, Levels, Screen, Selected, Session, Sfx, VizRoot, drag_scroll, max_scroll_y,
+    scroll_by,
+};
 use crate::quantum::{Cell, Gate, Level};
 use bevy::{
     input::mouse::{MouseScrollUnit, MouseWheel},
@@ -226,6 +229,7 @@ fn body(session: &Session, fonts: Fonts) -> impl Bundle + use<> {
                 WheelScroll,
                 Hovered::default(),
                 ScrollPosition::default(),
+                observe(drag_scroll),
                 Node {
                     flex_grow: 1.0,
                     min_width: px(0),
@@ -274,6 +278,7 @@ fn lesson_panel(
         WheelScroll,
         Hovered::default(),
         ScrollPosition::default(),
+        observe(drag_scroll),
         Node {
             width: px(LESSON_W),
             flex_shrink: 0.0,
@@ -518,10 +523,7 @@ fn wheel_scroll(
         if !hovered.get() {
             continue;
         }
-        let max = ((computed.content_size() - computed.size()) * computed.inverse_scale_factor())
-            .y
-            .max(0.0);
-        position.y = (position.y - dy).clamp(0.0, max);
+        position.y = scroll_by(position.y, -dy, max_scroll_y(computed));
     }
 }
 

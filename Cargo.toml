@@ -12,6 +12,11 @@ rand = "0.10.4"
 ron = "0.12.3"
 serde = { version = "1.0.229", features = ["derive"] }
 
+# Browser (wasm32) only.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] } # lets rand::rng() work in the browser
+web-sys = { version = "0.3", features = ["Window", "Storage"] }
+
 # Optimise dependencies even in dev builds so Bevy runs smoothly.
 [profile.dev]
 opt-level = 1
@@ -22,6 +27,14 @@ opt-level = 3
 # Profile used for the downloadable builds: `cargo build --profile dist`.
 [profile.dist]
 inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Profile for the browser build: optimise for download size.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = true

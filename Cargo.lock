@@ -4546,9 +4546,11 @@ name = "qubit-quest"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "getrandom",
  "rand",
  "ron",
  "serde",
+ "web-sys",
 ]
 
 [[package]]

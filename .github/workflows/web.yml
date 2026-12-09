@@ -1,0 +1,106 @@
+name: Web
+
+# Builds the browser (WebAssembly) version and publishes it to GitHub Pages
+# on every push to main. "Run workflow" does the same on demand.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN: qubit-quest
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: web
+
+      - name: Build
+        run: cargo build --locked --profile wasm-release --target wasm32-unknown-unknown
+
+      # The wasm-bindgen tool must be exactly the version of the wasm-bindgen
+      # crate the game was compiled against.
+      - name: wasm-bindgen version
+        id: bindgen
+        run: |
+          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install wasm-bindgen
+        run: cargo binstall --no-confirm "wasm-bindgen-cli@${{ steps.bindgen.outputs.version }}"
+
+      - name: Generate JavaScript bindings
+        run: |
+          mkdir -p site
+          wasm-bindgen --target web --no-typescript \
+            --out-dir site --out-name "$BIN" \
+            "target/wasm32-unknown-unknown/wasm-release/$BIN.wasm"
+          ls -l site
+
+      # Shrinking is optional: if wasm-opt cannot handle the file, ship it as built.
+      - name: Shrink the WebAssembly file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo WebAssembly/binaryen \
+            --pattern 'binaryen-*-x86_64-linux.tar.gz' --dir "$RUNNER_TEMP/binaryen"
+          tar -xzf "$RUNNER_TEMP"/binaryen/*.tar.gz -C "$RUNNER_TEMP/binaryen" --strip-components=1
+          wasm="site/${BIN}_bg.wasm"
+          if "$RUNNER_TEMP/binaryen/bin/wasm-opt" -Os "$wasm" -o "$wasm.opt"; then
+            mv "$wasm.opt" "$wasm"
+          else
+            echo "::warning::wasm-opt failed; publishing the unoptimised file"
+            rm -f "$wasm.opt"
+          fi
+          ls -l site
+
+      - name: Assemble the site
+        run: |
+          cp web/index.html site/
+          cp -r assets site/assets
+          rm -rf site/assets/src-art
+          cp LICENSE site/LICENSE.txt
+          touch site/.nojekyll
+          du -sh site
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v6
+      - id: deployment
+        uses: actions/deploy-pages@v5

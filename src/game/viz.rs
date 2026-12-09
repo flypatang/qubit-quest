@@ -13,7 +13,7 @@
 //! Bloch +x (`|+>`) is Bevy +Z (towards the camera), Bloch +y (`|+i>`) is Bevy +X (to the right).
 
 use super::theme::{ACCENT, GOLD, GREEN, MAGENTA, PANEL, TEXT, TEXT_DIM, WIRE, text};
-use super::{Fonts, Screen, Session, VizRoot};
+use super::{Fonts, Screen, Session, VizRoot, drag_scroll, max_scroll_y, scroll_by};
 use crate::quantum::{Complex, StateVector, basis_label};
 use bevy::{
     camera::{
@@ -26,6 +26,7 @@ use bevy::{
     prelude::*,
     render::render_resource::TextureFormat,
     ui::{ScrollPosition, widget::ImageNode},
+    ui_widgets::observe,
 };
 use std::f32::consts::PI;
 
@@ -726,6 +727,7 @@ fn spawn_viz(
                 VizScroll,
                 Hovered::default(),
                 ScrollPosition::default(),
+                observe(drag_scroll),
                 Node {
                     width: percent(100),
                     flex_grow: 1.0,
@@ -924,10 +926,7 @@ fn wheel_scroll(
         if !hovered.get() {
             continue;
         }
-        let max = ((computed.content_size() - computed.size()) * computed.inverse_scale_factor())
-            .y
-            .max(0.0);
-        position.y = (position.y - dy).clamp(0.0, max);
+        position.y = scroll_by(position.y, -dy, max_scroll_y(computed));
     }
 }
 

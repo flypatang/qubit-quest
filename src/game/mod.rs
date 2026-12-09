@@ -165,17 +165,72 @@ impl Plugin for GamePlugin {
     }
 }
 
-/// Sets [`UiScale`] so the whole UI shrinks or grows with the primary window, clamped to 0.5..=3.0.
+/// Sets [`UiScale`] so the whole UI shrinks or grows with the primary window, clamped to 0.3..=3.0.
+/// The low end is small enough for phones held in landscape.
 /// Does nothing when there is no primary window (headless runs and the screenshot harness).
 fn scale_ui(windows: Query<&Window, With<PrimaryWindow>>, ui_scale: Option<ResMut<UiScale>>) {
     let (Ok(window), Some(mut ui_scale)) = (windows.single(), ui_scale) else {
         return;
     };
-    let target = (window.width() / DESIGN_SIZE.x)
-        .min(window.height() / DESIGN_SIZE.y)
-        .clamp(0.5, 3.0);
+    let target = ui_scale_for(window.size());
     // Compare first, so the resource is only marked changed when the window size really changed the scale.
     if ui_scale.0 != target {
         ui_scale.0 = target;
+    }
+}
+
+/// The UI scale for a window of `size` logical pixels: the smaller of the width and height ratios to
+/// [`DESIGN_SIZE`], clamped to 0.3..=3.0.
+pub fn ui_scale_for(size: Vec2) -> f32 {
+    (size.x / DESIGN_SIZE.x)
+        .min(size.y / DESIGN_SIZE.y)
+        .clamp(0.3, 3.0)
+}
+
+/// How far a scroll container's content overflows it vertically, in logical pixels. The largest useful
+/// `ScrollPosition.y`.
+pub fn max_scroll_y(node: &ComputedNode) -> f32 {
+    ((node.content_size() - node.size()) * node.inverse_scale_factor())
+        .y
+        .max(0.0)
+}
+
+/// Moves a scroll offset by `change` and clamps it to `0.0..=max`, so it never leaves the content.
+pub fn scroll_by(offset: f32, change: f32, max: f32) -> f32 {
+    (offset + change).clamp(0.0, max.max(0.0))
+}
+
+/// Drag-to-scroll for the scroll containers (`WheelScroll` in `play.rs`, `VizScroll` in `viz.rs`).
+///
+/// Pointer events bubble up the hierarchy, so this runs for a drag that starts on the container or
+/// on any of its descendants. The content follows the pointer: dragging up scrolls down.
+pub fn drag_scroll(drag: On<PointerDrag>, mut panels: Query<(&mut ScrollPosition, &ComputedNode)>) {
+    let Ok((mut position, computed)) = panels.get_mut(drag.event_target()) else {
+        return;
+    };
+    position.y = scroll_by(position.y, -drag.delta.y, max_scroll_y(computed));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_by_moves_and_clamps() {
+        assert_eq!(scroll_by(10.0, 5.0, 100.0), 15.0);
+        assert_eq!(scroll_by(10.0, -50.0, 100.0), 0.0);
+        assert_eq!(scroll_by(90.0, 50.0, 100.0), 100.0);
+        // Content that fits (max 0) never scrolls.
+        assert_eq!(scroll_by(0.0, 30.0, 0.0), 0.0);
+        assert_eq!(scroll_by(0.0, -30.0, -5.0), 0.0);
+    }
+
+    #[test]
+    fn ui_scale_follows_window_and_clamps() {
+        assert_eq!(ui_scale_for(DESIGN_SIZE), 1.0);
+        assert_eq!(ui_scale_for(DESIGN_SIZE * 2.0), 2.0);
+        // Phones in landscape: a small window reaches the lower bound instead of 0.5.
+        assert_eq!(ui_scale_for(Vec2::new(400.0, 200.0)), 0.3);
+        assert_eq!(ui_scale_for(Vec2::splat(100_000.0)), 3.0);
     }
 }

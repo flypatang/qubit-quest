@@ -6,8 +6,9 @@ use super::theme::{
     primary_button, text,
 };
 use super::{Fonts, Levels, Screen, Selected};
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::app::AppExit;
 use bevy::{
-    app::AppExit,
     picking::hover::Hovered,
     prelude::*,
     ui_widgets::{Activate, Button, observe},
@@ -32,61 +33,59 @@ impl Plugin for MenuPlugin {
 
 fn spawn_menu(mut commands: Commands, fonts: Res<Fonts>, assets: Res<AssetServer>) {
     let emblem = assets.load("images/emblem.png");
-    commands.spawn((
-        DespawnOnExit(Screen::Menu),
-        full_screen(),
-        children![
-            (
+    commands
+        .spawn((DespawnOnExit(Screen::Menu), full_screen()))
+        .with_children(|root| {
+            root.spawn((
                 ImageNode::new(emblem),
                 Node {
                     width: px(180),
                     height: px(180),
                     ..default()
                 },
-            ),
-            text("QUBIT QUEST", &fonts.bold, 64.0, TEXT),
-            text(
+            ));
+            root.spawn(text("QUBIT QUEST", &fonts.bold, 64.0, TEXT));
+            root.spawn(text(
                 "Learn quantum computing by building circuits",
                 &fonts.regular,
                 20.0,
                 TEXT_DIM,
-            ),
-            (
-                Node {
-                    flex_direction: FlexDirection::Column,
-                    align_items: AlignItems::Center,
-                    row_gap: px(12),
-                    margin: UiRect::top(px(28)),
-                    ..default()
-                },
-                children![
-                    (
-                        primary_button("Play", &fonts),
-                        observe(|_: On<Activate>, mut next: ResMut<NextState<Screen>>| {
-                            next.set(Screen::LevelSelect);
-                        }),
+            ));
+            root.spawn(Node {
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: px(12),
+                margin: UiRect::top(px(28)),
+                ..default()
+            })
+            .with_children(|buttons| {
+                buttons.spawn((
+                    primary_button("Play", &fonts),
+                    observe(|_: On<Activate>, mut next: ResMut<NextState<Screen>>| {
+                        next.set(Screen::LevelSelect);
+                    }),
+                ));
+                buttons.spawn((
+                    button("Sandbox", &fonts),
+                    observe(
+                        |_: On<Activate>,
+                         mut selected: ResMut<Selected>,
+                         mut next: ResMut<NextState<Screen>>| {
+                            selected.0 = None;
+                            next.set(Screen::Play);
+                        },
                     ),
-                    (
-                        button("Sandbox", &fonts),
-                        observe(
-                            |_: On<Activate>,
-                             mut selected: ResMut<Selected>,
-                             mut next: ResMut<NextState<Screen>>| {
-                                selected.0 = None;
-                                next.set(Screen::Play);
-                            },
-                        ),
-                    ),
-                    (
-                        button("Quit", &fonts),
-                        observe(|_: On<Activate>, mut exit: MessageWriter<AppExit>| {
-                            exit.write(AppExit::Success);
-                        }),
-                    ),
-                ],
-            ),
-        ],
-    ));
+                ));
+                // Browsers cannot quit, so the web build has no Quit button.
+                #[cfg(not(target_arch = "wasm32"))]
+                buttons.spawn((
+                    button("Quit", &fonts),
+                    observe(|_: On<Activate>, mut exit: MessageWriter<AppExit>| {
+                        exit.write(AppExit::Success);
+                    }),
+                ));
+            });
+        });
 }
 
 fn spawn_level_select(
