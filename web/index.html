@@ -61,14 +61,7 @@
     #bar { width: 220px; height: 6px; border-radius: 3px; background: #1e2748; overflow: hidden; }
     #bar-fill { width: 0; height: 100%; background: #4cc9f0; transition: width 0.2s; }
     #loading.error p { color: #ef476f; }
-    #loading[hidden], #rotate[hidden] { display: none; }
-    /* Phones held upright are too narrow for the circuit board: ask for landscape. */
-    #rotate { display: none; z-index: 20; }
-    #rotate .phone { font-size: 56px; animation: tilt 2.4s ease-in-out infinite; }
-    @keyframes tilt { 0%, 30% { transform: rotate(0); } 60%, 100% { transform: rotate(-90deg); } }
-    @media (orientation: portrait) and (max-width: 700px) {
-      #rotate { display: flex; }
-    }
+    #loading[hidden] { display: none; }
   </style>
 </head>
 <body>
@@ -79,12 +72,6 @@
     <h1>QUBIT QUEST</h1>
     <div id="bar"><div id="bar-fill"></div></div>
     <p id="status">Loading…</p>
-  </div>
-
-  <div id="rotate" class="overlay">
-    <div class="phone">📱</div>
-    <h1>Turn your phone sideways</h1>
-    <p>Qubit Quest needs a wide screen for the circuit board.</p>
   </div>
 
   <script type="module">

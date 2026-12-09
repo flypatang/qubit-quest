@@ -2,6 +2,15 @@
 //!
 //! Run with `cargo run --example screenshots`. The PNGs are written to `target/screenshots/`.
 //!
+//! Options:
+//! - `--size WxH` lays the UI out for a logical window of that size (phones use the phone layouts),
+//!   and writes to `target/screenshots/WxH/`. Without it the wide 1280x800 layout is used as before.
+//! - `--scale-factor F` renders `F` times as many pixels, like a high-density screen. The layout is the
+//!   same as at 1x: the UI scale is multiplied by `F` (see [`PixelDensity`]), so design sizes are
+//!   unchanged while text and lines are drawn at `F` times the resolution. Default 1.
+//!
+//! Example for a phone: `cargo run --example screenshots -- --size 390x844 --scale-factor 2`.
+//!
 //! The app has no primary window and no winit. A 1280x800 image is the render target of a `Camera2d`
 //! that is the default UI camera, so all of the game's root UI nodes draw onto it. The Bloch-sphere
 //! camera in `viz.rs` renders to its own texture as usual. A frame counter drives a fixed list of
@@ -19,16 +28,18 @@ use bevy::{
     window::ExitCondition,
     winit::WinitPlugin,
 };
-use qubit_quest::game::{GamePlugin, Levels, Screen, Selected, Session, editor, theme};
+use qubit_quest::game::{
+    GamePlugin, Levels, PixelDensity, Screen, Selected, Session, ViewportOverride, editor,
+    layout_for, play::LessonState, theme,
+};
 use qubit_quest::quantum::{Cell, Gate, Level};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 
-/// Output size of every screenshot, in pixels.
-const WIDTH: u32 = 1280;
-const HEIGHT: u32 = 800;
+/// The logical size of a screenshot when `--size` is not given.
+const DEFAULT_SIZE: (u32, u32) = (1280, 800);
 /// Frames to wait after a scene is set up, so fonts and images load and layout and animations settle.
 const SETTLE_FRAMES: u32 = 40;
 /// Frames to wait for a screen to appear or for a file to be written before giving up.
@@ -47,7 +58,15 @@ struct Scene {
     screen: Screen,
     level: Option<&'static str>,
     sandbox: bool,
+    /// On a phone, whether the lesson modal is open when the scene's setup runs.
+    lesson_open: bool,
     setup: fn(&mut World),
+}
+
+/// The size of the render target in physical pixels.
+#[derive(Resource, Clone, Copy)]
+struct Frame {
+    physical: UVec2,
 }
 
 /// Where the driver currently is in the frame-by-frame script.
@@ -80,7 +99,49 @@ struct Script {
     pending: Option<PathBuf>,
 }
 
+/// The command-line options.
+struct Options {
+    /// The logical window size, if `--size` was given.
+    size: Option<(u32, u32)>,
+    scale: f32,
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Options {
+    let mut options = Options {
+        size: None,
+        scale: 1.0,
+    };
+    let mut args = args;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--size" => {
+                let value = args.next().expect("--size needs a value like 390x844");
+                let (w, h) = value
+                    .split_once('x')
+                    .expect("--size needs a value like 390x844");
+                options.size = Some((
+                    w.parse().expect("--size width"),
+                    h.parse().expect("--size height"),
+                ));
+            }
+            "--scale-factor" => {
+                options.scale = args
+                    .next()
+                    .expect("--scale-factor needs a number")
+                    .parse()
+                    .expect("--scale-factor needs a number");
+            }
+            other => panic!("unknown argument {other:?}"),
+        }
+    }
+    options
+}
+
 fn main() {
+    let options = parse_args(std::env::args().skip(1));
+    let (lw, lh) = options.size.unwrap_or(DEFAULT_SIZE);
+    let logical = Vec2::new(lw as f32, lh as f32);
+    let phone = layout_for(logical).0 != qubit_quest::game::LayoutMode::Wide;
     // Progress must never touch the user's real save file. Set this before the app reads it.
     let data_dir =
         std::env::temp_dir().join(format!("qubit-quest-screenshots-{}", std::process::id()));
@@ -88,41 +149,53 @@ fn main() {
     // SAFETY: called on the main thread before any other thread is started.
     unsafe { std::env::set_var("QUBIT_QUEST_DATA_DIR", &data_dir) };
 
-    let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/screenshots");
-    std::fs::create_dir_all(&out_dir).expect("create target/screenshots");
+    let mut out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/screenshots");
+    if options.size.is_some() {
+        out_dir = out_dir.join(format!("{lw}x{lh}"));
+    }
+    std::fs::create_dir_all(&out_dir).expect("create the screenshot directory");
+    let physical = UVec2::new(
+        (lw as f32 * options.scale).round() as u32,
+        (lh as f32 * options.scale).round() as u32,
+    );
 
-    App::new()
-        .add_plugins(
-            DefaultPlugins
-                .set(WindowPlugin {
-                    primary_window: None,
-                    exit_condition: ExitCondition::DontExit,
-                    ..default()
-                })
-                .disable::<WinitPlugin>(),
-        )
-        .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::from_secs_f64(
-            1.0 / 60.0,
-        )))
-        .add_plugins(GamePlugin)
-        .insert_resource(ClearColor(theme::BG))
-        .insert_resource(Script {
-            scenes: scenes(),
-            index: 0,
-            phase: Phase::Reset,
-            out_dir,
-            pending: None,
-        })
-        .add_systems(Startup, spawn_camera)
-        .add_systems(Update, drive)
-        .run();
+    let mut app = App::new();
+    if options.size.is_some() {
+        app.insert_resource(ViewportOverride(logical))
+            .insert_resource(PixelDensity(options.scale));
+    }
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: ExitCondition::DontExit,
+                ..default()
+            })
+            .disable::<WinitPlugin>(),
+    )
+    .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::from_secs_f64(
+        1.0 / 60.0,
+    )))
+    .add_plugins(GamePlugin)
+    .insert_resource(ClearColor(theme::BG))
+    .insert_resource(Frame { physical })
+    .insert_resource(Script {
+        scenes: scenes(phone),
+        index: 0,
+        phase: Phase::Reset,
+        out_dir,
+        pending: None,
+    })
+    .add_systems(Startup, spawn_camera)
+    .add_systems(Update, drive)
+    .run();
 }
 
 /// Renders the UI to an off-screen image through the one camera that draws all of it.
-fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>, frame: Res<Frame>) {
     let image = Image::new_target_texture(
-        WIDTH,
-        HEIGHT,
+        frame.physical.x,
+        frame.physical.y,
         bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
         None,
     );
@@ -139,14 +212,16 @@ fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     commands.insert_resource(ScreenshotTarget(handle));
 }
 
-/// The list of screenshots, in the order they are taken.
-fn scenes() -> Vec<Scene> {
-    vec![
+/// The list of screenshots, in the order they are taken. Phones also get a scene with the lesson
+/// modal open; the other level scenes close it, so that they show the board.
+fn scenes(phone: bool) -> Vec<Scene> {
+    let mut list = vec![
         Scene {
             name: "01-menu",
             screen: Screen::Menu,
             level: None,
             sandbox: false,
+            lesson_open: false,
             setup: nothing,
         },
         Scene {
@@ -154,6 +229,7 @@ fn scenes() -> Vec<Scene> {
             screen: Screen::LevelSelect,
             level: None,
             sandbox: false,
+            lesson_open: false,
             setup: nothing,
         },
         Scene {
@@ -161,6 +237,16 @@ fn scenes() -> Vec<Scene> {
             screen: Screen::Play,
             level: Some("flip"),
             sandbox: false,
+            lesson_open: false,
+            setup: nothing,
+        },
+        // Phones only: the lesson modal as it opens when the level is entered.
+        Scene {
+            name: "03a-level1-lesson-open",
+            screen: Screen::Play,
+            level: Some("flip"),
+            sandbox: false,
+            lesson_open: true,
             setup: nothing,
         },
         Scene {
@@ -168,6 +254,7 @@ fn scenes() -> Vec<Scene> {
             screen: Screen::Play,
             level: Some("flip"),
             sandbox: false,
+            lesson_open: false,
             setup: hold_x,
         },
         Scene {
@@ -175,6 +262,7 @@ fn scenes() -> Vec<Scene> {
             screen: Screen::Play,
             level: Some("flip"),
             sandbox: false,
+            lesson_open: false,
             setup: solve,
         },
         Scene {
@@ -182,6 +270,7 @@ fn scenes() -> Vec<Scene> {
             screen: Screen::LevelSelect,
             level: None,
             sandbox: false,
+            lesson_open: false,
             setup: nothing,
         },
         Scene {
@@ -189,6 +278,7 @@ fn scenes() -> Vec<Scene> {
             screen: Screen::Play,
             level: Some("phase"),
             sandbox: false,
+            lesson_open: false,
             setup: nothing,
         },
         Scene {
@@ -196,6 +286,7 @@ fn scenes() -> Vec<Scene> {
             screen: Screen::Play,
             level: Some("bell"),
             sandbox: false,
+            lesson_open: false,
             setup: bell_partial,
         },
         Scene {
@@ -203,6 +294,7 @@ fn scenes() -> Vec<Scene> {
             screen: Screen::Play,
             level: Some("bell"),
             sandbox: false,
+            lesson_open: false,
             setup: solve_then_measure,
         },
         Scene {
@@ -210,6 +302,7 @@ fn scenes() -> Vec<Scene> {
             screen: Screen::Play,
             level: Some("bell"),
             sandbox: false,
+            lesson_open: false,
             setup: bell_invalid,
         },
         Scene {
@@ -217,6 +310,7 @@ fn scenes() -> Vec<Scene> {
             screen: Screen::Play,
             level: Some("ghz"),
             sandbox: false,
+            lesson_open: false,
             setup: ghz_stepping,
         },
         Scene {
@@ -224,6 +318,7 @@ fn scenes() -> Vec<Scene> {
             screen: Screen::Play,
             level: Some("grover"),
             sandbox: false,
+            lesson_open: false,
             setup: nothing,
         },
         Scene {
@@ -231,9 +326,14 @@ fn scenes() -> Vec<Scene> {
             screen: Screen::Play,
             level: None,
             sandbox: true,
+            lesson_open: false,
             setup: sandbox_circuit,
         },
-    ]
+    ];
+    if !phone {
+        list.retain(|scene| scene.name != "03a-level1-lesson-open");
+    }
+    list
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -364,6 +464,13 @@ fn step(world: &mut World, script: &mut Script) -> bool {
             let session_ready =
                 scene.screen != Screen::Play || world.contains_resource::<Session>();
             if current == scene.screen && session_ready {
+                if scene.screen == Screen::Play {
+                    // Phones open the lesson when a level is entered; scenes say whether it stays open.
+                    *world.resource_mut::<LessonState>() = LessonState {
+                        open: scene.lesson_open,
+                        auto: true,
+                    };
+                }
                 (scene.setup)(world);
                 script.phase = Phase::Wait(SETTLE_FRAMES);
             } else if waited >= TIMEOUT_FRAMES {

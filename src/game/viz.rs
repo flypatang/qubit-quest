@@ -13,7 +13,7 @@
 //! Bloch +x (`|+>`) is Bevy +Z (towards the camera), Bloch +y (`|+i>`) is Bevy +X (to the right).
 
 use super::theme::{ACCENT, GOLD, GREEN, MAGENTA, PANEL, TEXT, TEXT_DIM, WIRE, text};
-use super::{Fonts, Screen, Session, VizRoot, drag_scroll, max_scroll_y, scroll_by};
+use super::{Fonts, Screen, Session, UiMetrics, VizRoot, drag_scroll, max_scroll_y, scroll_by};
 use crate::quantum::{Complex, StateVector, basis_label};
 use bevy::{
     camera::{
@@ -36,12 +36,11 @@ const VIZ_LAYER: usize = 1;
 pub const COLUMN_INNER_W: f32 = 348.0;
 /// Gap above each sphere inside its cell.
 const SPHERE_TOP: f32 = 6.0;
-/// Room below each sphere inside its cell, for the `q0` label.
+/// Room below each sphere inside its cell, for the `q0` label. Phones use 14 px labels, which need more.
 const LABEL_ROOM: f32 = 24.0;
-/// Height in logical pixels of the bar chart.
-const BAR_H: f32 = 120.0;
-/// Bar fraction used for the dim stub of an (almost) zero probability.
-const BASELINE_FRAC: f32 = 2.0 / BAR_H;
+const PHONE_LABEL_ROOM: f32 = 22.0;
+/// Bar fraction used for the dim stub of an (almost) zero probability (2 px of the desktop's 120 px bars).
+const BASELINE_FRAC: f32 = 2.0 / 120.0;
 /// Arrows shorter than this are replaced by a glowing dot at the centre.
 const ARROW_MIN: f32 = 0.02;
 /// Length of an arrow head in world units (sphere radius is 1).
@@ -103,10 +102,14 @@ pub struct BlochLayout {
     pub rows: usize,
     /// Diameter of each sphere.
     pub sphere_px: f32,
+    /// Width of the whole block.
+    pub width: f32,
+    /// Room below each sphere inside its cell, for the qubit label.
+    pub label_room: f32,
 }
 
 impl BlochLayout {
-    /// The layout for `n` qubits. Spheres shrink as the register grows, to fit the column.
+    /// The desktop layout for `n` qubits. Spheres shrink as the register grows, to fit the column.
     pub fn for_qubits(n: usize) -> Self {
         let (cols, rows) = grid_shape(n);
         let sphere_px = match n {
@@ -119,22 +122,57 @@ impl BlochLayout {
             cols,
             rows,
             sphere_px,
+            width: COLUMN_INNER_W,
+            label_room: LABEL_ROOM,
+        }
+    }
+
+    /// The phone layout for `n` qubits in a column `width` wide. Upright phones put every sphere in
+    /// one row, at most 110 across. Sideways phones use one row of at most 100 across, or a 2x2 grid
+    /// of at most 90 for four qubits.
+    pub fn for_phone(n: usize, width: f32, landscape: bool) -> Self {
+        let (cols, rows) = if landscape && n >= 4 {
+            (2, 2)
+        } else {
+            (n.max(1), 1)
+        };
+        let max_sphere = match (landscape, rows) {
+            (true, 2) => 90.0,
+            (true, _) => 100.0,
+            (false, _) => 110.0,
+        };
+        let cell_w = width / cols as f32;
+        BlochLayout {
+            cols,
+            rows,
+            sphere_px: (cell_w - 8.0).min(max_sphere).max(40.0),
+            width,
+            label_room: PHONE_LABEL_ROOM,
+        }
+    }
+
+    /// The layout for `n` qubits in the layout in use.
+    pub fn for_metrics(n: usize, metrics: &UiMetrics) -> Self {
+        if metrics.is_phone() {
+            Self::for_phone(n, metrics.viz_inner_w(), metrics.is_landscape())
+        } else {
+            Self::for_qubits(n)
         }
     }
 
     /// Width of one cell.
     pub fn cell_w(&self) -> f32 {
-        COLUMN_INNER_W / self.cols as f32
+        self.width / self.cols as f32
     }
 
     /// Height of one cell: the sphere, its margins, and the label strip.
     pub fn cell_h(&self) -> f32 {
-        SPHERE_TOP + self.sphere_px + LABEL_ROOM
+        SPHERE_TOP + self.sphere_px + self.label_room
     }
 
     /// The displayed size of the whole block in logical pixels.
     pub fn size(&self) -> Vec2 {
-        Vec2::new(COLUMN_INNER_W, self.cell_h() * self.rows as f32)
+        Vec2::new(self.width, self.cell_h() * self.rows as f32)
     }
 
     /// The pixel size of the render texture: twice the displayed size, for crisp lines.
@@ -281,7 +319,7 @@ pub fn phase_color(arg: f64) -> Color {
     Color::hsl(phase_hue(arg), 0.85, 0.6)
 }
 
-/// The fraction of [`BAR_H`] a bar of probability `p` fills. Tiny probabilities get a stub.
+/// The fraction of the chart height a bar of probability `p` fills. Tiny probabilities get a stub.
 pub fn bar_fraction(p: f64) -> f32 {
     if p < 0.001 {
         BASELINE_FRAC
@@ -386,13 +424,16 @@ pub fn format_state(state: &StateVector) -> String {
     out
 }
 
-/// The font size of the bar labels for `n` qubits, so that the columns fit the chart width.
-fn label_size(n: usize) -> f32 {
-    match n {
-        0..=1 => 13.0,
-        2 => 12.0,
-        3 => 10.0,
-        _ => 8.0,
+/// The font size of the bar labels for `n` qubits, so that the columns fit the chart width. Phones
+/// use 14 px up to three qubits; the 16 columns of four qubits stay small.
+fn label_size(n: usize, phone: bool) -> f32 {
+    match (phone, n) {
+        (true, 0..=3) => 14.0,
+        (true, _) => 10.0,
+        (false, 0..=1) => 13.0,
+        (false, 2) => 12.0,
+        (false, 3) => 10.0,
+        (false, _) => 8.0,
     }
 }
 
@@ -465,6 +506,8 @@ struct BlochArrow {
 /// Animated display values. Targets are refreshed on session changes; the `*_now` values follow them.
 #[derive(Resource)]
 struct VizState {
+    /// The layout this state was built for. Phone text and chart sizes come from it.
+    metrics: UiMetrics,
     /// The off-screen texture the Bloch camera draws into. Removed from the assets on leaving Play.
     target: Handle<Image>,
     bloch_now: Vec<Vec3>,
@@ -502,9 +545,10 @@ impl Snapshot {
 }
 
 impl VizState {
-    fn new(session: &Session, target: Handle<Image>) -> Self {
+    fn new(session: &Session, target: Handle<Image>, metrics: UiMetrics) -> Self {
         let snap = Snapshot::of(session);
         VizState {
+            metrics,
             target,
             bloch_now: snap.bloch.clone(),
             bloch_target: snap.bloch,
@@ -693,6 +737,16 @@ fn init_bloch_assets(
     commands.insert_resource(assets);
 }
 
+/// Frees the visualisation's render target and state, if they exist. Called before the play screen
+/// is rebuilt for a new layout; the 3D scene is despawned with the rest of the screen.
+pub fn release_render_target(world: &mut World) {
+    if let Some(state) = world.remove_resource::<VizState>() {
+        world
+            .resource_mut::<Assets<Image>>()
+            .remove(state.target.id());
+    }
+}
+
 /// Builds the 3D scene and the UI of a freshly added [`VizRoot`].
 fn spawn_viz(
     mut commands: Commands,
@@ -700,14 +754,16 @@ fn spawn_viz(
     session: Option<Res<Session>>,
     fonts: Option<Res<Fonts>>,
     assets: Option<Res<BlochAssets>>,
+    metrics: Res<UiMetrics>,
     mut images: ResMut<Assets<Image>>,
 ) {
     let (Some(session), Some(fonts), Some(assets)) = (session, fonts, assets) else {
         return;
     };
+    let metrics = *metrics;
     for root in &roots {
         let n = session.current_state().n_qubits();
-        let layout = BlochLayout::for_qubits(n);
+        let layout = BlochLayout::for_metrics(n, &metrics);
         let (tw, th) = layout.texture_size();
         let target = images.add(Image::new_target_texture(
             tw,
@@ -720,7 +776,7 @@ fn spawn_viz(
         let camera = camera_transform();
         spawn_scene(&mut commands, &assets, &target, &layout, &camera, n);
 
-        let state = VizState::new(&session, target.clone());
+        let state = VizState::new(&session, target.clone(), metrics);
         let mut dynamic = Entity::PLACEHOLDER;
         let fonts_ref = &fonts;
         let size = layout.size();
@@ -741,7 +797,12 @@ fn spawn_viz(
                 },
             ))
             .with_children(|c| {
-                c.spawn(text("QUBITS", &fonts_ref.bold, 13.0, ACCENT));
+                c.spawn(text(
+                    "QUBITS",
+                    &fonts_ref.bold,
+                    metrics.pick(13.0, 14.0),
+                    ACCENT,
+                ));
                 c.spawn(Node {
                     width: px(size.x),
                     height: px(size.y),
@@ -788,7 +849,12 @@ fn spawn_viz(
                                     },
                                     ..default()
                                 },
-                                children![text(format!("q{q}"), &fonts_ref.bold, 12.0, TEXT)],
+                                children![text(
+                                    format!("q{q}"),
+                                    &fonts_ref.bold,
+                                    metrics.pick(12.0, 14.0),
+                                    TEXT
+                                )],
                             ));
                         }
                     });
@@ -890,7 +956,7 @@ fn animate_viz(
     }
 
     for (bar, mut node) in &mut bars {
-        let height = px(state.bar_now[bar.index] * BAR_H);
+        let height = px(state.bar_now[bar.index] * state.metrics.chart_h());
         if node.height != height {
             node.height = height;
         }
@@ -1026,7 +1092,13 @@ fn fade(c: Color, alpha: f32) -> Color {
 }
 
 /// One line of per-qubit statistics. The tag is magenta when the qubit is entangled.
-fn qubit_line(q: usize, p_one: f64, purity: f64, mono: &Handle<Font>) -> impl Bundle + use<> {
+fn qubit_line(
+    q: usize,
+    p_one: f64,
+    purity: f64,
+    mono: &Handle<Font>,
+    size: f32,
+) -> impl Bundle + use<> {
     let (tag_color, tag_text) = if is_entangled(purity) {
         (MAGENTA, qubit_tag(purity))
     } else {
@@ -1040,8 +1112,8 @@ fn qubit_line(q: usize, p_one: f64, purity: f64, mono: &Handle<Font>) -> impl Bu
             ..default()
         },
         children![
-            (text(summary, mono, 12.0, TEXT), TextLayout::no_wrap()),
-            (text(tag_text, mono, 12.0, tag_color), TextLayout::no_wrap()),
+            (text(summary, mono, size, TEXT), TextLayout::no_wrap()),
+            (text(tag_text, mono, size, tag_color), TextLayout::no_wrap()),
         ],
     )
 }
@@ -1050,6 +1122,9 @@ fn qubit_line(q: usize, p_one: f64, purity: f64, mono: &Handle<Font>) -> impl Bu
 struct BarSpec {
     index: usize,
     n: usize,
+    /// Height of the bar area, and whether the labels are phone-sized.
+    chart_h: f32,
+    phone: bool,
     prob: f64,
     arg: f64,
     target: Option<f64>,
@@ -1060,7 +1135,7 @@ struct BarSpec {
 
 /// One column of the chart: optional shot count, the bar with its goal marker, ket and percentage.
 fn bar_column(spec: BarSpec, mono: Handle<Font>) -> impl Bundle + use<> {
-    let size = label_size(spec.n);
+    let size = label_size(spec.n, spec.phone);
     let color = if spec.prob < 0.001 {
         WIRE
     } else {
@@ -1092,7 +1167,7 @@ fn bar_column(spec: BarSpec, mono: Handle<Font>) -> impl Bundle + use<> {
             (
                 Node {
                     width: percent(100),
-                    height: px(BAR_H),
+                    height: px(spec.chart_h),
                     flex_direction: FlexDirection::Column,
                     justify_content: JustifyContent::End,
                     ..default()
@@ -1102,7 +1177,7 @@ fn bar_column(spec: BarSpec, mono: Handle<Font>) -> impl Bundle + use<> {
                         Bar { index: spec.index },
                         Node {
                             width: percent(100),
-                            height: px(spec.height * BAR_H),
+                            height: px(spec.height * spec.chart_h),
                             ..default()
                         },
                         BackgroundColor(color),
@@ -1110,7 +1185,7 @@ fn bar_column(spec: BarSpec, mono: Handle<Font>) -> impl Bundle + use<> {
                     (
                         Node {
                             position_type: PositionType::Absolute,
-                            bottom: px(target_frac * BAR_H),
+                            bottom: px(target_frac * spec.chart_h),
                             left: px(0),
                             width: percent(100),
                             height: px(2),
@@ -1150,16 +1225,34 @@ fn build_dynamic(
     let fidelity = target.as_ref().map(|t| session.final_state().fidelity(t));
     let shots = session.shots.as_ref();
     let measured = session.last_measurement;
+    let metrics = state.metrics;
+    let phone = metrics.is_phone();
+    // Body text: 13 on the desktop, 14 (the phone minimum) on phones.
+    let small = metrics.pick(13.0, 14.0);
+    let body = metrics.pick(12.0, 14.0);
+    let square = metrics.pick(12.0, 16.0);
+    let legend_label = metrics.pick(10.0, 14.0);
 
     commands
         .entity(container)
         .despawn_children()
         .with_children(|p| {
             for q in 0..n {
-                p.spawn(qubit_line(q, cur.prob_one(q), cur.purity(q), &fonts.mono));
+                p.spawn(qubit_line(
+                    q,
+                    cur.prob_one(q),
+                    cur.purity(q),
+                    &fonts.mono,
+                    body,
+                ));
             }
 
-            p.spawn(text("MEASUREMENT PROBABILITIES", &fonts.bold, 13.0, ACCENT));
+            p.spawn(text(
+                "MEASUREMENT PROBABILITIES",
+                &fonts.bold,
+                small,
+                ACCENT,
+            ));
             p.spawn(Node {
                 width: percent(100),
                 column_gap: px(bar_gap(n)),
@@ -1175,6 +1268,8 @@ fn build_dynamic(
                     let spec = BarSpec {
                         index: i,
                         n,
+                        chart_h: metrics.chart_h(),
+                        phone,
                         prob: probs[i],
                         arg: relative_arg(&amps, i),
                         target: target_probs.as_ref().map(|t| t[i]),
@@ -1210,8 +1305,8 @@ fn build_dynamic(
                                 let arg = k as f64 * std::f64::consts::FRAC_PI_4;
                                 squares.spawn((
                                     Node {
-                                        width: px(12),
-                                        height: px(12),
+                                        width: px(square),
+                                        height: px(square),
                                         flex_shrink: 0.0,
                                         ..default()
                                     },
@@ -1230,7 +1325,7 @@ fn build_dynamic(
                                     PHASE_LABELS.iter().find(|(i, _)| *i == k).map(|(_, s)| *s);
                                 labels
                                     .spawn(Node {
-                                        width: px(12),
+                                        width: px(square),
                                         flex_shrink: 0.0,
                                         justify_content: JustifyContent::Center,
                                         ..default()
@@ -1238,7 +1333,7 @@ fn build_dynamic(
                                     .with_children(|cell| {
                                         if let Some(s) = label {
                                             cell.spawn((
-                                                text(s, &fonts.mono, 10.0, TEXT_DIM),
+                                                text(s, &fonts.mono, legend_label, TEXT_DIM),
                                                 TextLayout::no_wrap(),
                                             ));
                                         }
@@ -1246,27 +1341,32 @@ fn build_dynamic(
                             }
                         });
                 });
-                row.spawn(text("bar colour = phase", &fonts.regular, 11.0, TEXT_DIM));
+                row.spawn(text(
+                    "bar colour = phase",
+                    &fonts.regular,
+                    metrics.pick(11.0, 14.0),
+                    TEXT_DIM,
+                ));
             });
 
-            p.spawn(text("STATE", &fonts.bold, 13.0, ACCENT));
-            p.spawn(text(format_state(&cur), &fonts.mono, 12.0, TEXT));
+            p.spawn(text("STATE", &fonts.bold, small, ACCENT));
+            p.spawn(text(format_state(&cur), &fonts.mono, body, TEXT));
 
             if let Some(counts) = shots {
                 let total: usize = counts.iter().sum();
-                p.spawn(text(format!("{total} shots"), &fonts.mono, 12.0, TEXT_DIM));
+                p.spawn(text(format!("{total} shots"), &fonts.mono, body, TEXT_DIM));
             }
             if let Some(i) = measured {
                 p.spawn(text(
                     format!("Measured: |{}⟩", basis_label(i, n)),
                     &fonts.bold,
-                    13.0,
+                    small,
                     GOLD,
                 ));
             }
             if let Some(f) = fidelity {
                 let color = if is_matched(f) { GREEN } else { TEXT };
-                p.spawn(text(match_text(f), &fonts.bold, 13.0, color));
+                p.spawn(text(match_text(f), &fonts.bold, small, color));
             }
         });
 }
@@ -1322,6 +1422,34 @@ mod tests {
                 assert!(c.x > cell_x && c.x < cell_x + layout.cell_w());
             }
         }
+    }
+
+    #[test]
+    fn phone_layouts_fit_their_column() {
+        for (width, landscape) in [(380.0, false), (370.0, true)] {
+            for n in 1..=4 {
+                let layout = BlochLayout::for_phone(n, width, landscape);
+                let size = layout.size();
+                assert!(size.x <= width + 1e-3, "n={n} landscape={landscape}");
+                assert!(layout.sphere_px >= 40.0 && layout.sphere_px <= 110.0);
+                // Upright phones put every sphere in one row, as the spec asks.
+                if !landscape {
+                    assert_eq!((layout.cols, layout.rows), (n, 1));
+                }
+                // Each sphere sits in its own cell, with its label room below it.
+                for i in 0..n {
+                    let c = layout.centre_px(i);
+                    assert!(c.x - layout.sphere_px / 2.0 >= -1e-3);
+                    assert!(c.x + layout.sphere_px / 2.0 <= size.x + 1e-3);
+                }
+                let (tw, th) = layout.texture_size();
+                assert_eq!(tw as f32, 2.0 * size.x);
+                assert_eq!(th as f32, 2.0 * size.y);
+            }
+        }
+        // Sideways, four qubits form a 2x2 grid.
+        let four = BlochLayout::for_phone(4, 370.0, true);
+        assert_eq!((four.cols, four.rows), (2, 2));
     }
 
     #[test]
@@ -1548,8 +1676,11 @@ mod tests {
         assert_eq!(ket_label(5, 4), "0101");
         assert_eq!(percent_label(0.5, 2), "50%");
         assert_eq!(percent_label(0.5, 4), "50");
-        assert!(label_size(1) > label_size(2));
-        assert!(label_size(2) > label_size(3));
-        assert!(label_size(3) > label_size(4));
+        assert!(label_size(1, false) > label_size(2, false));
+        assert!(label_size(2, false) > label_size(3, false));
+        assert!(label_size(3, false) > label_size(4, false));
+        // Phones keep 14 px labels up to three qubits: the eight states of three qubits included.
+        assert_eq!(label_size(3, true), 14.0);
+        assert!(label_size(4, true) < 14.0);
     }
 }

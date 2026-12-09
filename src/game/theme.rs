@@ -103,36 +103,115 @@ pub struct ThemedButton {
     pub base: Color,
 }
 
+/// How a button looks: its colour family, label size and touch-sized minimums. Desktop buttons use
+/// [`ButtonLook::plain`] and [`ButtonLook::accent`]; phone layouts use the `touch` variants.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ButtonLook {
+    /// Accent-filled (the main call to action) rather than the usual raised panel colour.
+    pub primary: bool,
+    /// Label size in logical pixels.
+    pub font_px: f32,
+    /// Smallest width and height, in logical pixels.
+    pub min_w: f32,
+    pub min_h: f32,
+    /// Padding inside the button.
+    pub pad: UiRect,
+}
+
+impl ButtonLook {
+    /// The desktop look: 18 px label with generous padding.
+    pub fn plain(primary: bool) -> Self {
+        ButtonLook {
+            primary,
+            font_px: 18.0,
+            min_w: 0.0,
+            min_h: 0.0,
+            pad: UiRect::axes(px(22), px(12)),
+        }
+    }
+
+    /// The desktop look of a primary button, filled with the accent colour.
+    pub fn accent() -> Self {
+        Self::plain(true)
+    }
+
+    /// A phone look: at least `min_w` by 40 with a label of `font_px`, so it is a comfortable tap target.
+    pub fn touch(primary: bool, font_px: f32, min_w: f32) -> Self {
+        ButtonLook {
+            primary,
+            font_px,
+            min_w,
+            min_h: 40.0,
+            pad: UiRect::axes(px(6), px(6)),
+        }
+    }
+
+    /// A tighter phone look for a row of many buttons: the same 40 high, with less side padding.
+    pub fn compact(primary: bool, font_px: f32, min_w: f32) -> Self {
+        ButtonLook {
+            pad: UiRect::axes(px(4), px(6)),
+            ..Self::touch(primary, font_px, min_w)
+        }
+    }
+}
+
 /// A styled headless button with a text label. It has no click behaviour yet: add an
 /// observer, e.g. `commands.spawn((button("Play", &fonts), observe(|_: On<Activate>| ..)))`.
 pub fn button<S: Into<String>>(label: S, fonts: &Fonts) -> impl Bundle + use<S> {
-    themed_button(label, fonts.bold.clone(), PANEL_LIGHT, TEXT)
+    styled_button(label, fonts, ButtonLook::plain(false))
 }
 
 /// A button filled with the accent colour, for the main call to action on a screen.
 pub fn primary_button<S: Into<String>>(label: S, fonts: &Fonts) -> impl Bundle + use<S> {
-    themed_button(label, fonts.bold.clone(), ACCENT, BG)
+    styled_button(label, fonts, ButtonLook::accent())
 }
 
-fn themed_button<S: Into<String>>(
+/// A button drawn with `look`. Desktop and phone buttons share this type, so one call site can pick
+/// either look at runtime.
+pub fn styled_button<S: Into<String>>(
+    label: S,
+    fonts: &Fonts,
+    look: ButtonLook,
+) -> impl Bundle + use<S> {
+    let (base, text_color) = if look.primary {
+        (ACCENT, BG)
+    } else {
+        (PANEL_LIGHT, TEXT)
+    };
+    let node = Node {
+        min_width: px(look.min_w),
+        min_height: px(look.min_h),
+        padding: look.pad,
+        justify_content: JustifyContent::Center,
+        align_items: AlignItems::Center,
+        border_radius: BorderRadius::all(px(if look.min_h > 0.0 { 8.0 } else { 10.0 })),
+        ..default()
+    };
+    themed_button_with(
+        label,
+        fonts.bold.clone(),
+        base,
+        text_color,
+        look.font_px,
+        node,
+    )
+}
+
+fn themed_button_with<S: Into<String>>(
     label: S,
     font: Handle<Font>,
     base: Color,
     text_color: Color,
+    font_px: f32,
+    node: Node,
 ) -> impl Bundle + use<S> {
     (
         Button,
         Hovered::default(),
         ThemedButton { base },
-        Node {
-            padding: UiRect::axes(px(22), px(12)),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            border_radius: BorderRadius::all(px(10)),
-            ..default()
-        },
+        node,
         BackgroundColor(base),
-        children![text(label, &font, 18.0, text_color)],
+        children![text(label, &font, font_px, text_color)],
     )
 }
 

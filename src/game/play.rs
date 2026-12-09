@@ -2,26 +2,28 @@
 //!
 //! Session lifecycle: entering [`Screen::Play`] builds a [`Session`] from [`Selected`] and spawns the
 //! layout; leaving it removes the session, and every entity is despawned via [`DespawnOnExit`].
+//!
+//! Phones (see [`LayoutMode`]) get a different arrangement: a slim top bar, a one-line goal strip,
+//! and the lesson as a modal card that opens when a level is entered. A rotation rebuilds the screen
+//! through [`rebuild_play`] without touching the [`Session`].
 
 use super::progress::Progress;
 use super::theme::{
-    ACCENT, BG, GOLD, GREEN, PANEL, PANEL_LIGHT, TEXT, TEXT_DIM, button, primary_button, text,
+    ACCENT, BG, ButtonLook, GOLD, GREEN, PANEL, PANEL_LIGHT, TEXT, TEXT_DIM, button,
+    primary_button, styled_button, text,
 };
 use super::{
-    EditorRoot, Fonts, Levels, Screen, Selected, Session, Sfx, VizRoot, drag_scroll, max_scroll_y,
-    scroll_by,
+    EditorRoot, Fonts, Levels, Screen, Selected, Session, Sfx, UiMetrics, VizRoot, WheelScroll,
+    drag_scroll,
 };
 use crate::quantum::{Cell, Gate, Level};
 use bevy::{
-    input::mouse::{MouseScrollUnit, MouseWheel},
     picking::hover::Hovered,
     prelude::*,
     ui_widgets::{Activate, observe},
 };
 
-/// Pixels scrolled per wheel line.
-const LINE_HEIGHT: f32 = 21.0;
-/// Layout of the play screen at the 1280 px design width, in logical pixels.
+/// Layout of the desktop play screen at the 1280 px design width, in logical pixels.
 pub const WINDOW_W: f32 = 1280.0;
 pub const BODY_PAD: f32 = 12.0;
 pub const BODY_GAP: f32 = 12.0;
@@ -45,25 +47,55 @@ struct CampaignDoneButton;
 #[derive(Component)]
 struct HintText;
 
-/// Marker for a panel that scrolls with the mouse wheel while hovered.
+/// Whether the lesson modal is shown on phones, and whether it opened by itself when the level was
+/// entered (its button then reads "Start") or from the "Lesson" button (it reads "Close").
+///
+/// Desktops do not use it. Rotating the phone keeps it, so a closed lesson stays closed.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LessonState {
+    /// Whether the modal is on screen.
+    pub open: bool,
+    /// Whether it opened when the level was entered.
+    pub auto: bool,
+}
+
+impl Default for LessonState {
+    fn default() -> Self {
+        LessonState {
+            open: true,
+            auto: true,
+        }
+    }
+}
+
+/// Marker for the phone lesson modal: a dimmed backdrop over the whole screen.
 #[derive(Component)]
-struct WheelScroll;
+struct LessonModal;
+
+/// Marker for the phone modal's big button, whose label reads "Start" or "Close".
+#[derive(Component)]
+struct LessonAction;
 
 /// Builds the play screen and its game flow (solving, status bar, navigation).
 pub struct PlayPlugin;
 
 impl Plugin for PlayPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(OnEnter(Screen::Play), enter_play)
+        app.init_resource::<LessonState>()
+            .add_systems(OnEnter(Screen::Play), enter_play)
             .add_systems(OnExit(Screen::Play), exit_play)
             .add_systems(OnEnter(Screen::Reload), restart_play)
             .add_systems(
                 Update,
-                (detect_solution, update_status_bar, play_escape)
+                (
+                    detect_solution,
+                    update_status_bar,
+                    play_escape,
+                    update_lesson,
+                )
                     .run_if(in_state(Screen::Play))
                     .run_if(resource_exists::<Session>),
-            )
-            .add_systems(Update, wheel_scroll);
+            );
     }
 }
 
@@ -127,11 +159,30 @@ fn enter_play(
     selected: Res<Selected>,
     levels: Res<Levels>,
     fonts: Res<Fonts>,
+    metrics: Res<UiMetrics>,
+    mut lesson: ResMut<LessonState>,
 ) {
+    // Entering a level opens its lesson on phones. A rebuild never comes through here.
+    *lesson = LessonState {
+        open: true,
+        auto: true,
+    };
     // The session is inserted before the UI is spawned so that the layout reads the real puzzle.
     let session = new_session(selected.0, &levels.0);
-    spawn_play_ui(&mut commands, &session, fonts.clone());
+    spawn_play_ui(&mut commands, &session, &fonts, &metrics, &lesson);
     commands.insert_resource(session);
+}
+
+/// Respawns the play screen for a new [`UiMetrics`], keeping the session and the lesson state.
+/// Run by [`super::rebuild_screen`] after the old screen's entities are gone.
+pub fn rebuild_play(
+    mut commands: Commands,
+    session: Res<Session>,
+    fonts: Res<Fonts>,
+    metrics: Res<UiMetrics>,
+    lesson: Res<LessonState>,
+) {
+    spawn_play_ui(&mut commands, &session, &fonts, &metrics, &lesson);
 }
 
 fn exit_play(mut commands: Commands) {
@@ -142,12 +193,18 @@ fn restart_play(mut next: ResMut<NextState<Screen>>) {
     next.set(Screen::Play);
 }
 
-fn spawn_play_ui(commands: &mut Commands, session: &Session, fonts: Fonts) {
+fn spawn_play_ui(
+    commands: &mut Commands,
+    session: &Session,
+    fonts: &Fonts,
+    metrics: &UiMetrics,
+    lesson: &LessonState,
+) {
     let title = match session.level_index {
         Some(i) => format!("Level {} · {}", i + 1, session.level.title),
         None => "Sandbox".to_owned(),
     };
-    commands.spawn((
+    let root = (
         DespawnOnExit(Screen::Play),
         Node {
             width: percent(100),
@@ -155,15 +212,397 @@ fn spawn_play_ui(commands: &mut Commands, session: &Session, fonts: Fonts) {
             // so the root grew past the window and pushed the status bar off the bottom.
             height: vh(100),
             flex_direction: FlexDirection::Column,
+            // Without this a root may grow to its content's minimum width and overflow the screen.
+            min_width: px(0),
             ..default()
         },
         BackgroundColor(BG),
+    );
+    if !metrics.is_phone() {
+        commands.spawn((
+            root,
+            children![
+                top_bar(title, session.level.concept.clone(), fonts.clone()),
+                body(session, fonts.clone()),
+                status_bar(fonts.clone()),
+            ],
+        ));
+        return;
+    }
+    // About 0.6 em per character in the bold face, with the back and lesson buttons taking the rest.
+    let title_chars = ((metrics.design.x - 140.0) / (16.0 * 0.6)).max(8.0) as usize;
+    commands.spawn(root).with_children(|p| {
+        p.spawn(phone_top_bar(fit_text(&title, title_chars), fonts.clone()));
+        p.spawn(goal_strip(fonts.clone()));
+        p.spawn(phone_body(metrics));
+        p.spawn(lesson_modal(session, fonts.clone(), lesson));
+    });
+}
+
+/// Shortens `text` to at most `max_chars` characters, ending with an ellipsis when it is cut.
+pub fn fit_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", kept.trim_end())
+}
+
+/// The slim top bar of a phone: a back arrow, the title (cut to fit) and the lesson button.
+fn phone_top_bar(title: String, fonts: Fonts) -> impl Bundle + use<> {
+    (
+        Node {
+            width: percent(100),
+            height: px(44),
+            flex_shrink: 0.0,
+            align_items: AlignItems::Center,
+            padding: UiRect::axes(px(6), px(0)),
+            column_gap: px(6),
+            ..default()
+        },
+        BackgroundColor(PANEL),
         children![
-            top_bar(title, session.level.concept.clone(), fonts.clone()),
-            body(session, fonts.clone()),
-            status_bar(fonts),
+            (
+                styled_button("←", &fonts, ButtonLook::touch(false, 20.0, 40.0)),
+                observe(
+                    |_: On<Activate>,
+                     session: Res<Session>,
+                     mut next: ResMut<NextState<Screen>>| {
+                        next.set(back_target(&session));
+                    }
+                ),
+            ),
+            (
+                Node {
+                    flex_grow: 1.0,
+                    min_width: px(0),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                children![(text(title, &fonts.bold, 16.0, TEXT), TextLayout::no_wrap())],
+            ),
+            (
+                styled_button("Lesson", &fonts, ButtonLook::touch(false, 14.0, 40.0)),
+                observe(|_: On<Activate>, mut lesson: ResMut<LessonState>| {
+                    lesson.open = true;
+                    lesson.auto = false;
+                }),
+            ),
         ],
-    ));
+    )
+}
+
+/// The one-line goal under the top bar. It shows the goal, then the solved message with a "Next"
+/// button (or "Menu" after the last level). [`update_status_bar`] keeps it in step.
+fn goal_strip(fonts: Fonts) -> impl Bundle + use<> {
+    (
+        Node {
+            width: percent(100),
+            min_height: px(32),
+            flex_shrink: 0.0,
+            align_items: AlignItems::Center,
+            padding: UiRect::axes(px(8), px(4)),
+            column_gap: px(8),
+            ..default()
+        },
+        BackgroundColor(PANEL),
+        children![
+            (
+                Node {
+                    flex_grow: 1.0,
+                    min_width: px(0),
+                    ..default()
+                },
+                children![(
+                    StatusText,
+                    text(String::new(), &fonts.regular, 14.0, TEXT_DIM)
+                )],
+            ),
+            (
+                NextLevelButton,
+                styled_button("Next", &fonts, ButtonLook::touch(true, 14.0, 40.0)),
+                observe(next_level),
+            ),
+            (
+                CampaignDoneButton,
+                styled_button("Menu", &fonts, ButtonLook::touch(true, 14.0, 40.0)),
+                observe(|_: On<Activate>, mut next: ResMut<NextState<Screen>>| {
+                    next.set(Screen::Menu);
+                }),
+            ),
+        ],
+    )
+}
+
+/// The body of a phone. Portrait stacks the editor and the visualisation in one column that scrolls
+/// as a whole. Landscape puts them side by side, 56% and 44%, each scrolling on its own.
+fn phone_body(metrics: &UiMetrics) -> impl Bundle + use<> {
+    let landscape = metrics.is_landscape();
+    let pad = metrics.body_pad();
+    let gap = metrics.body_gap();
+    let node = if landscape {
+        Node {
+            width: percent(100),
+            flex_grow: 1.0,
+            flex_basis: px(0),
+            min_height: px(0),
+            flex_direction: FlexDirection::Row,
+            column_gap: px(gap),
+            padding: UiRect::all(px(pad)),
+            ..default()
+        }
+    } else {
+        Node {
+            width: percent(100),
+            flex_grow: 1.0,
+            flex_basis: px(0),
+            min_height: px(0),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(gap),
+            padding: UiRect::all(px(pad)),
+            overflow: Overflow::scroll_y(),
+            ..default()
+        }
+    };
+    let (editor_w, viz_w) = (metrics.editor_w(), metrics.viz_w());
+    (
+        node,
+        // Portrait: the column is the one scroll area. Landscape: each pane scrolls on its own. The
+        // marks are harmless on a pane that does not scroll, because its scroll range is then zero.
+        scroll_marks(),
+        children![
+            (
+                EditorRoot,
+                scroll_marks(),
+                Node {
+                    width: if landscape {
+                        px(editor_w)
+                    } else {
+                        percent(100)
+                    },
+                    flex_shrink: 0.0,
+                    min_width: px(0),
+                    min_height: px(0),
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::all(px(metrics.panel_pad())),
+                    border_radius: BorderRadius::all(px(metrics.radius())),
+                    overflow: if landscape {
+                        Overflow::scroll_y()
+                    } else {
+                        Overflow::visible()
+                    },
+                    flex_grow: if landscape { 1.0 } else { 0.0 },
+                    ..default()
+                },
+                BackgroundColor(PANEL),
+            ),
+            (
+                VizRoot,
+                Node {
+                    width: if landscape { px(viz_w) } else { percent(100) },
+                    flex_shrink: 0.0,
+                    min_width: px(0),
+                    min_height: px(0),
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::all(px(metrics.panel_pad())),
+                    border_radius: BorderRadius::all(px(metrics.radius())),
+                    ..default()
+                },
+                BackgroundColor(PANEL),
+            ),
+        ],
+    )
+}
+
+/// The components that make a panel scroll with the wheel and the drag.
+fn scroll_marks() -> impl Bundle {
+    (
+        WheelScroll,
+        Hovered::default(),
+        ScrollPosition::default(),
+        observe(drag_scroll),
+    )
+}
+
+/// The modal lesson card for phones: dimmed backdrop, a scrolling lesson, the goal and hint, and a
+/// large button that closes it. It blocks taps to the screen beneath, because it is the topmost node.
+fn lesson_modal(session: &Session, fonts: Fonts, lesson: &LessonState) -> impl Bundle + use<> {
+    let is_sandbox = session.is_sandbox();
+    let heading = if is_sandbox { "HOW IT WORKS" } else { "GOAL" };
+    let title = match session.level_index {
+        Some(i) => format!("Level {} · {}", i + 1, session.level.title),
+        None => "Sandbox".to_owned(),
+    };
+    let hint = session.level.hint.clone();
+    let shown = if lesson.open {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    let action_label = if lesson.auto { "Start" } else { "Close" };
+    (
+        LessonModal,
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0),
+            top: px(0),
+            width: percent(100),
+            height: percent(100),
+            display: shown,
+            padding: UiRect::all(px(8)),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        },
+        BackgroundColor(BG.with_alpha(0.88)),
+        children![(
+            Node {
+                width: percent(100),
+                max_width: px(360),
+                max_height: percent(94),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(12)),
+                row_gap: px(8),
+                border_radius: BorderRadius::all(px(8)),
+                ..default()
+            },
+            BackgroundColor(PANEL),
+            children![
+                text(title, &fonts.bold, 16.0, TEXT),
+                (
+                    WheelScroll,
+                    Hovered::default(),
+                    ScrollPosition::default(),
+                    observe(drag_scroll),
+                    Node {
+                        flex_grow: 1.0,
+                        flex_shrink: 1.0,
+                        min_height: px(0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(10),
+                        overflow: Overflow::scroll_y(),
+                        ..default()
+                    },
+                    children![
+                        text(session.level.lesson.clone(), &fonts.regular, 14.0, TEXT),
+                        text(heading, &fonts.bold, 14.0, ACCENT),
+                        text(session.level.goal.clone(), &fonts.regular, 16.0, TEXT),
+                        lesson_hint(hint, is_sandbox, &fonts),
+                        lesson_legend(is_sandbox, &fonts),
+                    ],
+                ),
+                (
+                    LessonAction,
+                    styled_button(
+                        action_label,
+                        &fonts,
+                        ButtonLook {
+                            primary: true,
+                            font_px: 18.0,
+                            min_w: 200.0,
+                            min_h: 48.0,
+                            pad: UiRect::axes(px(8), px(8)),
+                        },
+                    ),
+                    observe(|_: On<Activate>, mut lesson: ResMut<LessonState>| {
+                        lesson.open = false;
+                    }),
+                ),
+            ],
+        )],
+    )
+}
+
+/// The "Show hint" button and the hint it reveals. Empty in the sandbox.
+fn lesson_hint(hint: String, is_sandbox: bool, fonts: &Fonts) -> impl Bundle + use<> {
+    (
+        Node {
+            display: if is_sandbox {
+                Display::None
+            } else {
+                Display::Flex
+            },
+            flex_direction: FlexDirection::Column,
+            row_gap: px(8),
+            ..default()
+        },
+        children![
+            (
+                styled_button("Show hint", fonts, ButtonLook::touch(false, 14.0, 40.0)),
+                observe(
+                    |_: On<Activate>, mut hints: Query<&mut Node, With<HintText>>| {
+                        for mut node in &mut hints {
+                            node.display = Display::Flex;
+                        }
+                    }
+                ),
+            ),
+            (
+                HintText,
+                Node {
+                    display: Display::None,
+                    padding: UiRect::all(px(8)),
+                    border_radius: BorderRadius::all(px(6)),
+                    ..default()
+                },
+                BackgroundColor(PANEL_LIGHT),
+                children![text(hint, &fonts.regular, 14.0, GOLD)],
+            ),
+        ],
+    )
+}
+
+/// The gate legend, shown in the sandbox lesson in place of a hint.
+fn lesson_legend(is_sandbox: bool, fonts: &Fonts) -> impl Bundle + use<> {
+    (
+        Node {
+            display: if is_sandbox {
+                Display::Flex
+            } else {
+                Display::None
+            },
+            flex_direction: FlexDirection::Column,
+            row_gap: px(6),
+            ..default()
+        },
+        children![
+            text("GATES", &fonts.bold, 14.0, ACCENT),
+            text(gate_legend(), &fonts.regular, 14.0, TEXT_DIM),
+        ],
+    )
+}
+
+/// Keeps the lesson modal and its button in step with [`LessonState`]. The modal is spawned in the
+/// right state already, so this only runs when the state changes.
+fn update_lesson(
+    lesson: Res<LessonState>,
+    mut modals: Query<&mut Node, With<LessonModal>>,
+    actions: Query<&Children, With<LessonAction>>,
+    mut labels: Query<&mut Text>,
+) {
+    if !lesson.is_changed() {
+        return;
+    }
+    let shown = if lesson.open {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    for mut node in &mut modals {
+        if node.display != shown {
+            node.display = shown;
+        }
+    }
+    let label = if lesson.auto { "Start" } else { "Close" };
+    for children in &actions {
+        for child in children.iter() {
+            if let Ok(mut t) = labels.get_mut(child)
+                && t.0 != label
+            {
+                t.0 = label.to_owned();
+            }
+        }
+    }
 }
 
 fn top_bar(title: String, concept: String, fonts: Fonts) -> impl Bundle + use<> {
@@ -493,8 +932,15 @@ fn play_escape(
     keys: Res<ButtonInput<KeyCode>>,
     mut session: ResMut<Session>,
     mut next: ResMut<NextState<Screen>>,
+    metrics: Res<UiMetrics>,
+    mut lesson: ResMut<LessonState>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
+        // On phones the open lesson is on top, so Esc closes it first.
+        if metrics.is_phone() && lesson.open {
+            lesson.open = false;
+            return;
+        }
         // Esc first puts down a held palette piece; only otherwise does it leave the screen.
         if session.selected.is_some() {
             session.selected = None;
@@ -504,32 +950,20 @@ fn play_escape(
     }
 }
 
-/// Scrolls whichever [`WheelScroll`] panel the pointer is over, clamped to its content.
-fn wheel_scroll(
-    mut wheel: MessageReader<MouseWheel>,
-    mut panels: Query<(&Hovered, &mut ScrollPosition, &ComputedNode), With<WheelScroll>>,
-) {
-    let mut dy = 0.0;
-    for event in wheel.read() {
-        dy += match event.unit {
-            MouseScrollUnit::Line => event.y * LINE_HEIGHT,
-            MouseScrollUnit::Pixel => event.y,
-        };
-    }
-    if dy == 0.0 {
-        return;
-    }
-    for (hovered, mut position, computed) in &mut panels {
-        if !hovered.get() {
-            continue;
-        }
-        position.y = scroll_by(position.y, -dy, max_scroll_y(computed));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_text_cuts_with_an_ellipsis() {
+        assert_eq!(fit_text("Short", 10), "Short");
+        assert_eq!(
+            fit_text("Level 1 · The Bit Flip", 22),
+            "Level 1 · The Bit Flip"
+        );
+        assert_eq!(fit_text("Level 20 · Grover's Search", 12), "Level 20 ·…");
+        assert_eq!(fit_text("abcdef", 1), "…");
+    }
 
     #[test]
     fn sandbox_has_every_piece() {

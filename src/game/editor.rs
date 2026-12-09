@@ -10,10 +10,10 @@
 use super::audio::NoClickSound;
 use super::play::{BODY_GAP, BODY_PAD, EDITOR_PAD, LESSON_W, VIZ_W, WINDOW_W};
 use super::theme::{
-    ACCENT, BG, GOLD, PANEL, RED, TEXT, TEXT_DIM, WIRE, button, cell_color, cell_label, cell_name,
-    text,
+    ACCENT, BG, ButtonLook, GOLD, PANEL, RED, TEXT, TEXT_DIM, WIRE, cell_color, cell_label,
+    cell_name, styled_button, text,
 };
-use super::{EditorRoot, Fonts, Screen, Session, Sfx};
+use super::{EditorRoot, Fonts, Screen, Session, Sfx, UiMetrics};
 use crate::quantum::{Cell, Circuit, ColumnStatus, Gate, basis_label};
 use bevy::{
     color::Alpha,
@@ -30,14 +30,19 @@ pub const SLOT_MAX: f32 = 64.0;
 const GAP_RATIO: f32 = 10.0 / 64.0;
 /// Size of a cell's symbol, as a fraction of the slot size (28 px at 64 px).
 const FONT_RATIO: f32 = 28.0 / 64.0;
-/// Side length of a palette tile, which does not change with the board.
+/// Side length of a palette tile on the desktop, which does not change with the board.
 const PALETTE_SLOT: f32 = 64.0;
+/// Phone palette tiles: the side is 44 when they fit in one row, never less than 40.
+const PHONE_TILE_MAX: f32 = 44.0;
+const PHONE_TILE_MIN: f32 = 40.0;
+/// Gap between phone palette tiles.
+const PHONE_TILE_GAP: f32 = 4.0;
 /// Width of the divider between prep and editable columns, including its margins.
 const DIVIDER_W: f32 = 10.0;
 /// Padding of the board panel, and the wire label's width and gap, in logical pixels.
-const BOARD_PAD: f32 = 16.0;
-const LABEL_W: f32 = 84.0;
-const LABEL_GAP: f32 = 10.0;
+pub const BOARD_PAD: f32 = 16.0;
+pub const LABEL_W: f32 = 84.0;
+pub const LABEL_GAP: f32 = 10.0;
 /// The width available to one wire row at the 1280 px design width: the centre column's inner width
 /// less the board padding, the wire label and its gap.
 pub const BOARD_WIRE_W: f32 = WINDOW_W
@@ -51,6 +56,47 @@ pub const BOARD_WIRE_W: f32 = WINDOW_W
     - LABEL_GAP;
 /// Number of shots taken by "Measure ×100".
 pub const SHOTS: usize = 100;
+
+/// How the slots of a board are sized: the limits on a slot's side, and whether the gap between
+/// slots is a fraction of the slot (desktop) or a fixed number of pixels (phone).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoardFit {
+    /// Smallest and largest side of a slot.
+    pub slot_min: f32,
+    pub slot_max: f32,
+    /// A fixed gap in logical pixels, or `None` for the desktop's proportional gap.
+    pub fixed_gap: Option<f32>,
+}
+
+impl BoardFit {
+    /// The desktop rule: slots from 40 to 64, with proportional gaps.
+    pub const WIDE: BoardFit = BoardFit {
+        slot_min: SLOT_MIN,
+        slot_max: SLOT_MAX,
+        fixed_gap: None,
+    };
+    /// The phone rule. Slots stay at least 40 so they remain tap targets, and the gap is 3 so that
+    /// eight columns still fit a 400-unit wide phone.
+    pub const PHONE: BoardFit = BoardFit {
+        slot_min: 40.0,
+        slot_max: 56.0,
+        fixed_gap: Some(3.0),
+    };
+
+    /// The rule for a layout: phone when `phone` is true.
+    pub fn for_mode(phone: bool) -> Self {
+        if phone { Self::PHONE } else { Self::WIDE }
+    }
+}
+
+/// The side of a phone palette tile for `n` tiles in `available_w` logical pixels.
+pub fn palette_tile_size(available_w: f32, n: usize) -> f32 {
+    if n == 0 {
+        return PHONE_TILE_MAX;
+    }
+    let gaps = (n - 1) as f32 * PHONE_TILE_GAP;
+    ((available_w - gaps) / n as f32).clamp(PHONE_TILE_MIN, PHONE_TILE_MAX)
+}
 
 /// An editable slot on the board: wire `qubit` in column `col`. Prep columns have no `Slot`.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,12 +274,13 @@ pub struct BoardScale {
 }
 
 impl BoardScale {
-    /// The scale for a board with `prep` fixed columns and `editable` player columns.
-    pub fn for_columns(prep: usize, editable: usize) -> Self {
-        let slot = fit_slot_size(BOARD_WIRE_W, prep, editable);
+    /// The scale for a board with `prep` fixed columns and `editable` player columns, on a wire
+    /// `available_w` wide.
+    pub fn for_columns(available_w: f32, prep: usize, editable: usize, fit: BoardFit) -> Self {
+        let slot = fit_slot_size(available_w, prep, editable, fit);
         BoardScale {
             slot,
-            gap: slot * GAP_RATIO,
+            gap: fit.fixed_gap.unwrap_or(slot * GAP_RATIO),
         }
     }
 
@@ -243,19 +290,26 @@ impl BoardScale {
     }
 }
 
-/// The largest slot size, within [`SLOT_MIN`]..=[`SLOT_MAX`], at which one wire of `prep + editable`
-/// columns fits in `available_w` logical pixels.
-pub fn fit_slot_size(available_w: f32, prep: usize, editable: usize) -> f32 {
+/// The largest slot size, within the limits of `fit`, at which one wire of `prep + editable` columns
+/// fits in `available_w` logical pixels.
+pub fn fit_slot_size(available_w: f32, prep: usize, editable: usize, fit: BoardFit) -> f32 {
     let cells = prep + editable;
     if cells == 0 {
-        return SLOT_MAX;
+        return fit.slot_max;
     }
     let dividers = usize::from(prep > 0);
     let items = cells + dividers;
-    // Every slot is one slot wide; every gap between items is GAP_RATIO slots wide.
-    let per_slot = cells as f32 + (items - 1) as f32 * GAP_RATIO;
     let fixed = dividers as f32 * DIVIDER_W;
-    ((available_w - fixed) / per_slot).clamp(SLOT_MIN, SLOT_MAX)
+    let slot = match fit.fixed_gap {
+        // Every slot is one slot wide; the gaps between items have a fixed width.
+        Some(gap) => (available_w - fixed - (items - 1) as f32 * gap) / cells as f32,
+        // Every slot is one slot wide; every gap between items is GAP_RATIO slots wide.
+        None => {
+            let per_slot = cells as f32 + (items - 1) as f32 * GAP_RATIO;
+            (available_w - fixed) / per_slot
+        }
+    };
+    slot.clamp(fit.slot_min, fit.slot_max)
 }
 
 /// The width of one wire row at `scale` with `prep` fixed and `editable` player columns.
@@ -356,7 +410,11 @@ fn with_session(session: &mut ResMut<Session>, edit: impl FnOnce(&mut Session) -
 }
 
 /// Adds the host container under every new [`EditorRoot`]. Its contents are built by [`rebuild_editor`].
-fn spawn_editor(mut commands: Commands, roots: Query<Entity, Added<EditorRoot>>) {
+fn spawn_editor(
+    mut commands: Commands,
+    roots: Query<Entity, Added<EditorRoot>>,
+    metrics: Res<UiMetrics>,
+) {
     for root in &roots {
         commands.spawn((
             EditorHost,
@@ -364,7 +422,7 @@ fn spawn_editor(mut commands: Commands, roots: Query<Entity, Added<EditorRoot>>)
             Node {
                 width: percent(100),
                 flex_direction: FlexDirection::Column,
-                row_gap: px(12),
+                row_gap: px(metrics.pick(12.0, 8.0)),
                 ..default()
             },
         ));
@@ -376,39 +434,58 @@ fn rebuild_editor(
     mut commands: Commands,
     session: Res<Session>,
     fonts: Res<Fonts>,
+    metrics: Res<UiMetrics>,
     hosts: Query<Entity, With<EditorHost>>,
     new_hosts: Query<(), Added<EditorHost>>,
 ) {
-    if !session.is_changed() && new_hosts.is_empty() {
+    if !session.is_changed() && new_hosts.is_empty() && !metrics.is_changed() {
         return;
     }
     let session: &Session = &session;
     let fonts: &Fonts = &fonts;
+    let metrics: &UiMetrics = &metrics;
     for host in &hosts {
         commands.entity(host).despawn_children();
         commands.entity(host).with_children(|p| {
-            spawn_board(p, session, fonts);
-            spawn_palette(p, session, fonts);
-            spawn_controls(p, session, fonts);
+            spawn_board(p, session, fonts, metrics);
+            spawn_palette(p, session, fonts, metrics);
+            spawn_controls(p, session, fonts, metrics);
         });
     }
 }
 
 /// The circuit board: one row per wire, with prep tiles, editable slots, connectors and the cursor.
-fn spawn_board(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts) {
+fn spawn_board(
+    p: &mut ChildSpawnerCommands,
+    session: &Session,
+    fonts: &Fonts,
+    metrics: &UiMetrics,
+) {
     let circuit = &session.circuit;
     let n_qubits = circuit.n_qubits();
     let n_columns = circuit.n_columns();
     let prep = &session.level.prep;
     let reasons = invalid_columns(circuit);
-    let scale = BoardScale::for_columns(prep.len(), n_columns);
+    let scale = BoardScale::for_columns(
+        metrics.board_wire_w(),
+        prep.len(),
+        n_columns,
+        metrics.board_fit(),
+    );
+    let label = |qubit: usize| {
+        if metrics.is_phone() {
+            format!("q{qubit}")
+        } else {
+            format!("q{qubit} |0⟩")
+        }
+    };
 
     p.spawn((
         Node {
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Center,
-            padding: UiRect::all(px(BOARD_PAD)),
-            border_radius: BorderRadius::all(px(12)),
+            padding: UiRect::all(px(metrics.board_pad())),
+            border_radius: BorderRadius::all(px(metrics.radius())),
             ..default()
         },
         BackgroundColor(BG),
@@ -419,17 +496,17 @@ fn spawn_board(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts) {
                 .spawn(Node {
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
-                    column_gap: px(LABEL_GAP),
+                    column_gap: px(metrics.label_gap()),
                     ..default()
                 })
                 .with_children(|row| {
                     row.spawn((
                         Node {
-                            width: px(LABEL_W),
+                            width: px(metrics.label_w()),
                             flex_shrink: 0.0,
                             ..default()
                         },
-                        text(format!("q{qubit} |0⟩"), &fonts.mono, 16.0, TEXT),
+                        text(label(qubit), &fonts.mono, metrics.pick(16.0, 14.0), TEXT),
                     ));
                     row.spawn(Node {
                         flex_direction: FlexDirection::Row,
@@ -459,10 +536,15 @@ fn spawn_board(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts) {
                 .collect();
             board.spawn((
                 Node {
-                    margin: UiRect::top(px(10)),
+                    margin: UiRect::top(px(metrics.pick(10.0, 6.0))),
                     ..default()
                 },
-                text(lines.join("\n"), &fonts.regular, 15.0, RED),
+                text(
+                    lines.join("\n"),
+                    &fonts.regular,
+                    metrics.pick(15.0, 14.0),
+                    RED,
+                ),
             ));
         }
     });
@@ -646,14 +728,22 @@ fn cursor_marker(on: bool, scale: BoardScale) -> impl Bundle {
     )
 }
 
-/// The palette: one tile per piece, with its name, shortcut and a description of the held piece.
-fn spawn_palette(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts) {
+/// The palette: one tile per piece. On the desktop each tile has its name and shortcut under it; on
+/// a phone the tiles are one row of bare squares, and the held piece's description sits below.
+fn spawn_palette(
+    p: &mut ChildSpawnerCommands,
+    session: &Session,
+    fonts: &Fonts,
+    metrics: &UiMetrics,
+) {
+    let phone = metrics.is_phone();
+    let inner_w = metrics.editor_w() - 2.0 * metrics.panel_pad() - 8.0;
     p.spawn((
         Node {
             flex_direction: FlexDirection::Column,
-            row_gap: px(10),
-            padding: UiRect::all(px(12)),
-            border_radius: BorderRadius::all(px(12)),
+            row_gap: px(metrics.pick(10.0, 6.0)),
+            padding: UiRect::all(px(metrics.pick(12.0, 4.0))),
+            border_radius: BorderRadius::all(px(metrics.radius())),
             ..default()
         },
         BackgroundColor(BG),
@@ -662,25 +752,43 @@ fn spawn_palette(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts)
         panel
             .spawn(Node {
                 flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(10),
+                flex_wrap: if phone {
+                    FlexWrap::NoWrap
+                } else {
+                    FlexWrap::Wrap
+                },
+                column_gap: px(if phone { PHONE_TILE_GAP } else { 10.0 }),
                 row_gap: px(10),
                 ..default()
             })
             .with_children(|row| {
+                let tile = palette_tile_size(inner_w, session.level.palette.len());
                 for &piece in &session.level.palette {
-                    row.spawn(palette_tile(piece, session.selected == Some(piece), fonts));
+                    let selected = session.selected == Some(piece);
+                    if phone {
+                        row.spawn(palette_tile_phone(piece, selected, fonts, tile));
+                    } else {
+                        row.spawn(palette_tile(piece, selected, fonts));
+                    }
                 }
             });
-        let hint = match session.selected {
-            Some(piece) => format!("{}: {}", cell_name(piece), description(piece)),
-            None => "Click a piece to pick it up, then click a slot. Esc puts it down.".to_owned(),
+        let hint = match (session.selected, phone) {
+            (Some(piece), _) => format!("{}: {}", cell_name(piece), description(piece)),
+            (None, true) => "Tap a piece, then a slot.".to_owned(),
+            (None, false) => {
+                "Click a piece to pick it up, then click a slot. Esc puts it down.".to_owned()
+            }
         };
-        panel.spawn(text(hint, &fonts.regular, 15.0, TEXT_DIM));
+        panel.spawn(text(
+            hint,
+            &fonts.regular,
+            metrics.pick(15.0, 14.0),
+            TEXT_DIM,
+        ));
     });
 }
 
-/// One palette tile. Selecting it picks the piece up; the selected tile has a bright outline.
+/// One desktop palette tile. Selecting it picks the piece up; the selected tile has a bright outline.
 fn palette_tile(piece: Cell, selected: bool, fonts: &Fonts) -> impl Bundle + use<> {
     let (outline_width, outline_color) = if selected {
         (3.0, TEXT)
@@ -731,10 +839,68 @@ fn palette_tile(piece: Cell, selected: bool, fonts: &Fonts) -> impl Bundle + use
     )
 }
 
+/// One phone palette tile: a bare square of `side` with the piece's symbol.
+fn palette_tile_phone(
+    piece: Cell,
+    selected: bool,
+    fonts: &Fonts,
+    side: f32,
+) -> impl Bundle + use<> {
+    let (outline_width, outline_color) = if selected {
+        (3.0, TEXT)
+    } else {
+        (0.0, Color::NONE)
+    };
+    (
+        PalettePiece(piece),
+        Node {
+            width: px(side),
+            height: px(side),
+            flex_shrink: 0.0,
+            border_radius: BorderRadius::all(px(8)),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        },
+        BackgroundColor(cell_color(piece)),
+        Outline {
+            width: px(outline_width),
+            offset: px(2),
+            color: outline_color,
+        },
+        observe(on_palette_click),
+        children![(
+            Pickable::IGNORE,
+            text(cell_label(piece), &fonts.bold, 22.0, BG)
+        )],
+    )
+}
+
 /// The controls row (cursor, clear, measure) and the readouts under it.
-fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts) {
+fn spawn_controls(
+    p: &mut ChildSpawnerCommands,
+    session: &Session,
+    fonts: &Fonts,
+    metrics: &UiMetrics,
+) {
     let n_columns = session.circuit.n_columns();
     let readout = readout_text(session);
+    // Phone buttons are touch-sized, so each is at least 40 high; the row has seven of them.
+    let nav = if metrics.is_phone() {
+        ButtonLook::compact(false, 14.0, 40.0)
+    } else {
+        ButtonLook::plain(false)
+    };
+    let action = if metrics.is_phone() {
+        ButtonLook::compact(false, 14.0, 0.0)
+    } else {
+        ButtonLook::plain(false)
+    };
+    let step_label = if metrics.is_phone() {
+        format!("{}/{}", session.cursor, n_columns)
+    } else {
+        format!("Step {} / {}", session.cursor, n_columns)
+    };
     p.spawn(Node {
         flex_direction: FlexDirection::Column,
         row_gap: px(8),
@@ -744,15 +910,19 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
         controls
             .spawn(Node {
                 flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
+                flex_wrap: if metrics.is_phone() {
+                    FlexWrap::NoWrap
+                } else {
+                    FlexWrap::Wrap
+                },
                 align_items: AlignItems::Center,
-                column_gap: px(8),
+                column_gap: px(metrics.pick(8.0, 3.0)),
                 row_gap: px(8),
                 ..default()
             })
             .with_children(|row| {
                 row.spawn((
-                    button("|◀", fonts),
+                    styled_button("|◀", fonts, nav),
                     NoClickSound,
                     observe(
                         |_: On<Activate>,
@@ -765,7 +935,15 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
                     ),
                 ));
                 row.spawn((
-                    button("◀ Step", fonts),
+                    styled_button(
+                        if metrics.is_phone() {
+                            "◀"
+                        } else {
+                            "◀ Step"
+                        },
+                        fonts,
+                        nav,
+                    ),
                     NoClickSound,
                     observe(
                         |_: On<Activate>,
@@ -778,7 +956,15 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
                     ),
                 ));
                 row.spawn((
-                    button("Step ▶", fonts),
+                    styled_button(
+                        if metrics.is_phone() {
+                            "▶"
+                        } else {
+                            "Step ▶"
+                        },
+                        fonts,
+                        nav,
+                    ),
                     NoClickSound,
                     observe(
                         |_: On<Activate>,
@@ -791,7 +977,7 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
                     ),
                 ));
                 row.spawn((
-                    button("▶|", fonts),
+                    styled_button("▶|", fonts, nav),
                     NoClickSound,
                     observe(
                         |_: On<Activate>,
@@ -804,7 +990,7 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
                     ),
                 ));
                 row.spawn((
-                    button("Clear", fonts),
+                    styled_button("Clear", fonts, action),
                     NoClickSound,
                     observe(
                         |_: On<Activate>,
@@ -817,7 +1003,7 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
                     ),
                 ));
                 row.spawn((
-                    button("Measure", fonts),
+                    styled_button("Measure", fonts, action),
                     NoClickSound,
                     observe(
                         |_: On<Activate>,
@@ -833,7 +1019,15 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
                     ),
                 ));
                 row.spawn((
-                    button("Measure ×100", fonts),
+                    styled_button(
+                        if metrics.is_phone() {
+                            "×100"
+                        } else {
+                            "Measure ×100"
+                        },
+                        fonts,
+                        action,
+                    ),
                     NoClickSound,
                     observe(
                         |_: On<Activate>,
@@ -849,13 +1043,18 @@ fn spawn_controls(p: &mut ChildSpawnerCommands, session: &Session, fonts: &Fonts
                     ),
                 ));
                 row.spawn(text(
-                    format!("Step {} / {}", session.cursor, n_columns),
+                    step_label,
                     &fonts.mono,
-                    16.0,
+                    metrics.pick(16.0, 14.0),
                     GOLD,
                 ));
             });
-        controls.spawn(text(readout, &fonts.mono, 16.0, TEXT_DIM));
+        controls.spawn(text(
+            readout,
+            &fonts.mono,
+            metrics.pick(16.0, 14.0),
+            TEXT_DIM,
+        ));
     });
 }
 
@@ -1213,14 +1412,15 @@ mod tests {
 
     #[test]
     fn board_slots_fit_the_centre_column_and_clamp() {
+        let fit = BoardFit::WIDE;
         // Sandbox: 8 editable columns, no prep. Grover: 2 prep columns and 5 editable.
         for (prep, editable) in [(0, 8), (2, 5), (0, 3), (1, 7), (0, 1)] {
-            let slot = fit_slot_size(BOARD_WIRE_W, prep, editable);
+            let slot = fit_slot_size(BOARD_WIRE_W, prep, editable, fit);
             assert!(
                 (SLOT_MIN..=SLOT_MAX).contains(&slot),
                 "{prep}+{editable}: {slot}"
             );
-            let scale = BoardScale::for_columns(prep, editable);
+            let scale = BoardScale::for_columns(BOARD_WIRE_W, prep, editable, fit);
             assert_eq!(scale.slot, slot);
             if slot > SLOT_MIN && slot < SLOT_MAX {
                 let width = wire_row_width(scale, prep, editable);
@@ -1235,11 +1435,46 @@ mod tests {
             }
         }
         // Few columns use the largest slot; the font and gap follow the slot.
-        assert_eq!(fit_slot_size(BOARD_WIRE_W, 0, 2), SLOT_MAX);
-        let big = BoardScale::for_columns(0, 2);
+        assert_eq!(fit_slot_size(BOARD_WIRE_W, 0, 2, fit), SLOT_MAX);
+        let big = BoardScale::for_columns(BOARD_WIRE_W, 0, 2, fit);
         assert!((big.font() - 28.0).abs() < 1e-4 && (big.gap - 10.0).abs() < 1e-4);
         // Many columns stop at the minimum rather than going below it.
-        assert_eq!(fit_slot_size(BOARD_WIRE_W, 0, 40), SLOT_MIN);
+        assert_eq!(fit_slot_size(BOARD_WIRE_W, 0, 40, fit), SLOT_MIN);
+    }
+
+    #[test]
+    fn phone_boards_fit_a_portrait_phone_with_tap_sized_slots() {
+        use crate::game::{LayoutMode, UiMetrics};
+        // A 390 wide phone is 400 design units across; its wire is what the metrics leave.
+        let metrics = UiMetrics::new(LayoutMode::PhonePortrait, Vec2::new(390.0, 844.0), 0.975);
+        let fit = metrics.board_fit();
+        let wire = metrics.board_wire_w();
+        // Every real board, the sandbox's eight columns included, keeps slots of at least 40 and fits.
+        let levels =
+            crate::quantum::LevelSet::from_ron_str(include_str!("../../assets/levels/levels.ron"))
+                .expect("levels parse");
+        let mut shapes: Vec<(usize, usize)> = vec![(0, 8)];
+        shapes.extend(levels.levels.iter().map(|l| (l.prep.len(), l.columns)));
+        for (prep, editable) in shapes {
+            let slot = fit_slot_size(wire, prep, editable, fit);
+            assert!(slot >= 40.0 - 1e-3, "{prep}+{editable}: {slot}");
+            let scale = BoardScale::for_columns(wire, prep, editable, fit);
+            assert_eq!(scale.gap, 3.0);
+            let row = wire_row_width(scale, prep, editable);
+            assert!(
+                row <= wire + 1e-3,
+                "{prep}+{editable}: row {row} > wire {wire}"
+            );
+        }
+    }
+
+    #[test]
+    fn palette_tiles_shrink_to_one_row() {
+        // Eight tiles of 44 with 4-unit gaps need 380 units; a narrower row shrinks them to 40 at least.
+        assert_eq!(palette_tile_size(380.0, 8), 44.0);
+        assert_eq!(palette_tile_size(372.0, 8), 43.0);
+        assert_eq!(palette_tile_size(10.0, 8), 40.0);
+        assert_eq!(palette_tile_size(400.0, 1), 44.0);
     }
 
     #[test]
