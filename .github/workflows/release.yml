@@ -93,7 +93,7 @@ jobs:
           cp "target/dist/$BIN" "dist/$dir/"
           cp -r assets "dist/$dir/assets"
           rm -rf "dist/$dir/assets/src-art"
-          cp README.md "dist/$dir/"
+          cp README.md LICENSE "dist/$dir/"
           tar -C dist -czf "dist/$dir.tar.gz" "$dir"
 
       - name: Package (Windows)
@@ -107,7 +107,7 @@ jobs:
           cp "target/dist/$BIN.exe" "dist/$dir/"
           cp -r assets "dist/$dir/assets"
           rm -rf "dist/$dir/assets/src-art"
-          cp README.md "dist/$dir/"
+          cp README.md LICENSE "dist/$dir/"
           (cd dist && 7z a -tzip "$dir.zip" "$dir")
 
       - name: Package (macOS app bundle)
@@ -166,7 +166,7 @@ jobs:
           # Ad-hoc signature: required for Apple Silicon to run the binary at all.
           codesign --force --deep --sign - "$app"
 
-          cp README.md "dist/$dir/"
+          cp README.md LICENSE "dist/$dir/"
           # ditto keeps the bundle's signature and permissions intact.
           ditto -c -k --keepParent "dist/$dir" "dist/$dir.zip"
 

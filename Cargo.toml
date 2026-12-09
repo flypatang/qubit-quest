@@ -2,6 +2,9 @@
 name = "qubit-quest"
 version = "0.1.0"
 edition = "2024"
+description = "A PC game for learning quantum computing visually"
+license = "MIT"
+repository = "https://github.com/flypatang/qubit-quest"
 
 [dependencies]
 bevy = "0.20.1"

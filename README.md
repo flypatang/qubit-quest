@@ -84,6 +84,10 @@ Layout:
 
 Qubit 0 is the top wire and the leftmost digit of a ket, so |10⟩ means the top qubit is 1.
 
-## Credits
+## Licence
 
-Fonts are [DejaVu](https://dejavu-fonts.github.io/) (licence in `assets/fonts/`). Artwork and sound effects were made for this project.
+You are free to use, change and build on Qubit Quest, including commercially, as long as you keep the credit to the original.
+
+- **Code** is under the [MIT licence](LICENSE): keep the copyright notice and licence text in copies.
+- **Game content** — levels and lesson text, artwork, sound effects and screenshots — is under [CC BY 4.0](assets/LICENSE.txt): credit it as *Based on "Qubit Quest" by flypatang (https://github.com/flypatang/qubit-quest), licensed under CC BY 4.0*.
+- **Fonts** are [DejaVu](https://dejavu-fonts.github.io/) under their own licence (`assets/fonts/DejaVu-LICENSE.txt`).
