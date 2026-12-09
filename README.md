@@ -43,7 +43,17 @@ A sandbox mode gives you three qubits and every gate with nothing to solve.
 
 A control dot (●) makes every gate in its column conditional on that qubit being 1. Two × marks in a column swap those wires.
 
-## Running
+## Download
+
+Ready-to-play builds for Windows, macOS and Linux are on the [releases page](https://github.com/flypatang/qubit-quest/releases/latest).
+
+- **Windows:** unzip and run `qubit-quest.exe`. If SmartScreen appears, choose *More info → Run anyway*.
+- **macOS:** unzip, then right-click *Qubit Quest.app → Open* the first time. If macOS still refuses, run `xattr -cr "Qubit Quest.app"` in Terminal.
+- **Linux:** extract and run `./qubit-quest`. Needs a Vulkan-capable graphics driver.
+
+Keep the `assets` folder next to the executable. The builds are not code-signed, which is why Windows and macOS ask for confirmation.
+
+## Building from source
 
 You need a recent stable Rust toolchain and, on Linux, the [usual Bevy system dependencies](https://github.com/bevyengine/bevy/blob/main/docs/linux_dependencies.md).
 
@@ -62,6 +72,8 @@ cargo test                        # simulator unit tests and headless game tests
 cargo clippy --all-targets
 cargo run --example screenshots   # render every screen off-screen to target/screenshots/
 ```
+
+To publish a release, bump `version` in `Cargo.toml` and push a matching tag (`git tag v0.2.0 && git push origin v0.2.0`). The Release workflow runs the tests, builds all three platforms and attaches the archives to a new GitHub release. Running the workflow manually builds the same archives without publishing.
 
 Layout:
 
