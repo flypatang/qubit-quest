@@ -1,5 +1,8 @@
 //! Desktop entry point for Qubit Quest.
 
+// Do not open a console window next to the game on Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use bevy::prelude::*;
 use qubit_quest::game::{GamePlugin, theme};
 
